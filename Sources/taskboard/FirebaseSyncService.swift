@@ -302,6 +302,59 @@ final class FirebaseSyncService {
         return value?.doubleValue != lastRemoteUpdatedAt
     }
 
+    /// Makes sure an image is in the cloud. Snapshots only carry its name, so this is
+    /// how other devices and the queue's agent get it.
+    func uploadAttachment(_ attachment: TaskAttachment) async throws {
+        let path = attachmentPath(attachment)
+        // Reading only the name avoids downloading an image that is already there.
+        guard try await attachmentRequest(path: path + "/fileName") == Data("null".utf8) else { return }
+        guard let data = TaskAttachmentStore.data(for: attachment) else {
+            throw AttachmentUploadError.missingFile(attachment.fileName)
+        }
+        // Realtime Database rejects strings over 10 MB, and base64 adds a third.
+        guard data.count <= 7_000_000 else { throw AttachmentUploadError.tooLarge(attachment.fileName) }
+        let body = try encoder.encode(["fileName": attachment.fileName, "data": data.base64EncodedString()])
+        _ = try await attachmentRequest(path: path, method: "PUT", body: body)
+    }
+
+    /// Uploads an image this Mac has, or downloads one it lacks. False if neither side has it yet.
+    func syncAttachment(_ attachment: TaskAttachment) async throws -> Bool {
+        if TaskAttachmentStore.data(for: attachment) != nil {
+            try await uploadAttachment(attachment)
+            return true
+        }
+        let response = try await attachmentRequest(path: attachmentPath(attachment) + "/data")
+        guard let encoded = try? decoder.decode(String?.self, from: response),
+              let data = Data(base64Encoded: encoded) else { return false }
+        try TaskAttachmentStore.store(data, for: attachment)
+        return true
+    }
+
+    private func attachmentPath(_ attachment: TaskAttachment) -> String {
+        "taskboardAttachments/\(session.userID)/\(attachment.id.uuidString)"
+    }
+
+    private func attachmentRequest(path: String, method: String = "GET", body: Data? = nil) async throws -> Data {
+        do {
+            return try await authenticatedRequest(path: path, method: method, body: body)
+        } catch let error as NSError where !requiresSignIn && error.domain == "taskboard.firebase"
+            && [401, 403].contains(error.code) {
+            throw AttachmentUploadError.denied
+        }
+    }
+
+    enum AttachmentUploadError: LocalizedError, Equatable {
+        case missingFile(String), tooLarge(String), denied
+
+        var errorDescription: String? {
+            switch self {
+            case let .missingFile(name): "\(name) hasn't synced yet. Open taskboard on the device where you added it, then try again."
+            case let .tooLarge(name): "\(name) is larger than 7 MB."
+            case .denied: "Firebase refused the image. Publish the updated web/firebase/database.rules.json first."
+            }
+        }
+    }
+
     func save(snapshot: TaskBoardSnapshot) async throws {
         try await withCheckedThrowingContinuation { continuation in
             do {

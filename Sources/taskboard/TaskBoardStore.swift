@@ -26,6 +26,7 @@ final class TaskBoardStore {
     private var supabaseSync: SupabaseSyncService?
     private var supabaseFallbackTask: Task<Void, Never>?
     private var firebaseFallbackTask: Task<Void, Never>?
+    private var attachmentSyncTask: Task<Void, Never>?
     private var lastDiskSnapshot: TaskBoardSnapshot?
     private var externalEditTask: Task<Void, Never>?
 #endif
@@ -96,6 +97,7 @@ final class TaskBoardStore {
     isolated deinit {
         externalEditTask?.cancel()
         firebaseFallbackTask?.cancel()
+        attachmentSyncTask?.cancel()
     }
 #endif
 
@@ -277,6 +279,63 @@ final class TaskBoardStore {
         persist("Move Task")
     }
 
+#if os(macOS)
+    /// Tasks whose images are uploading before they join the queue.
+    private(set) var queueUploads: Set<TaskItem.ID> = []
+    /// Why a task could not be queued, shown on its queue button.
+    private(set) var queueErrors: [TaskItem.ID: String] = [:]
+
+    /// Hands a task to the agent queue. With sync on, its images are uploaded
+    /// first, so an agent on another machine never claims a task without them.
+    func queueTask(taskID: TaskItem.ID, in boardID: TaskBoard.ID, skippingImages: Bool = false) {
+        guard let task = task(for: taskID, in: boardID),
+              !task.isCompleted, !task.isQueued, !queueUploads.contains(taskID) else { return }
+        queueErrors[taskID] = nil
+        guard !skippingImages, !task.attachments.isEmpty, usesFirebase else {
+            setQueued(taskID: taskID, in: boardID)
+            return
+        }
+
+        queueUploads.insert(taskID)
+        Task {
+            defer { queueUploads.remove(taskID) }
+            do {
+                guard let firebaseSync else { throw URLError(.userAuthenticationRequired) }
+                for attachment in task.attachments {
+                    try await firebaseSync.uploadAttachment(attachment)
+                }
+                setQueued(taskID: taskID, in: boardID)
+            } catch {
+                queueErrors[taskID] = error.localizedDescription
+            }
+        }
+    }
+
+    func dequeueTask(taskID: TaskItem.ID, in boardID: TaskBoard.ID) {
+        guard let b = boards.firstIndex(where: { $0.id == boardID }),
+              let t = boards[b].tasks.firstIndex(where: { $0.id == taskID }),
+              boards[b].tasks[t].queuedAt != nil else { return }
+        boards[b].tasks[t].queuedAt = nil
+        persist("Remove from Queue")
+    }
+
+    private var usesFirebase: Bool {
+        firebaseSync != nil
+            || (enablesCloudSync && FirebasePreferences.isEnabled && FirebasePreferences.hasProjectConfiguration)
+    }
+
+    private func setQueued(taskID: TaskItem.ID, in boardID: TaskBoard.ID) {
+        guard let b = boards.firstIndex(where: { $0.id == boardID }),
+              let t = boards[b].tasks.firstIndex(where: { $0.id == taskID }),
+              !boards[b].tasks[t].isCompleted else { return }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
+            boards[b].tasks[t].statusOverride = nil
+            boards[b].tasks[t].queuedAt = .now
+        }
+        persist("Add to Queue")
+    }
+#endif
+
     func clearTaskStatusOverride(taskIDs: [TaskItem.ID], in boardID: TaskBoard.ID) {
         guard let boardIndex = boards.firstIndex(where: { $0.id == boardID }) else { return }
         let taskIDs = Set(taskIDs)
@@ -326,7 +385,8 @@ final class TaskBoardStore {
         persist("Set Folder")
     }
 
-    func linkT3Project(id projectID: String?, title: String?, for boardID: TaskBoard.ID) {
+    /// Also fills in a missing board folder, which tells the queue's agent where to work.
+    func linkT3Project(id projectID: String?, title: String?, folderPath: String = "", for boardID: TaskBoard.ID) {
         guard let boardIndex = boards.firstIndex(where: { $0.id == boardID }),
               boards[boardIndex].t3ProjectID != projectID || boards[boardIndex].t3ProjectTitle != title else {
             return
@@ -334,23 +394,41 @@ final class TaskBoardStore {
 
         boards[boardIndex].t3ProjectID = projectID
         boards[boardIndex].t3ProjectTitle = projectID == nil ? nil : title
+        if boards[boardIndex].folderPath.isEmpty { boards[boardIndex].folderPath = folderPath }
         persist("Link Project")
     }
 
     func moveBoard(draggedID: TaskBoard.ID, to targetID: TaskBoard.ID) {
         guard
             draggedID != targetID,
-            let fromIndex = boards.firstIndex(where: { $0.id == draggedID }),
             let toIndex = boards.firstIndex(where: { $0.id == targetID })
         else {
             return
         }
 
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) {
-            boards.move(
-                fromOffsets: IndexSet(integer: fromIndex),
-                toOffset: toIndex > fromIndex ? toIndex + 1 : toIndex
-            )
+        moveBoard(id: draggedID, toIndex: toIndex)
+    }
+
+    func moveBoard(id: TaskBoard.ID, toIndex: Int, animated: Bool = true) {
+        guard
+            let fromIndex = boards.firstIndex(where: { $0.id == id }),
+            boards.indices.contains(toIndex),
+            fromIndex != toIndex
+        else {
+            return
+        }
+
+        let destination = toIndex > fromIndex ? toIndex + 1 : toIndex
+        if animated {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) {
+                boards.move(fromOffsets: IndexSet(integer: fromIndex), toOffset: destination)
+            }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                boards.move(fromOffsets: IndexSet(integer: fromIndex), toOffset: destination)
+            }
         }
         persist("Move Board")
     }
@@ -383,9 +461,7 @@ final class TaskBoardStore {
 
     func copyTask(_ task: TaskItem) {
 #if os(macOS)
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(task.title, forType: .string)
+        TaskPasteboard.copy(task)
 #elseif os(iOS)
         UIPasteboard.general.string = task.title
 #endif
@@ -417,11 +493,9 @@ final class TaskBoardStore {
             task.isCompleted = true
             task.statusOverride = nil
             task.completedAt = .now
+            task.queuedAt = nil
             boards[boardIndex].tasks.append(task)
         }
-#if os(macOS)
-        T3RunMonitor.shared.removeRuns(for: taskID)
-#endif
         persist("Mark Done")
     }
 
@@ -441,6 +515,7 @@ final class TaskBoardStore {
                 boards[boardIndex].tasks[taskIndex].isCompleted = true
                 boards[boardIndex].tasks[taskIndex].statusOverride = nil
                 boards[boardIndex].tasks[taskIndex].completedAt = .now
+                boards[boardIndex].tasks[taskIndex].queuedAt = nil
                 didChange = true
             }
 
@@ -597,6 +672,32 @@ final class TaskBoardStore {
             self?.syncStatus = .error(error.localizedDescription)
         })
         beginFirebaseFallback(firebaseSync)
+        beginAttachmentSync(firebaseSync)
+    }
+
+    /// Keeps the images of open tasks on both this Mac and the cloud.
+    func beginAttachmentSync(_ service: FirebaseSyncService, interval: Duration = .seconds(5)) {
+        attachmentSyncTask?.cancel()
+        attachmentSyncTask = Task { [weak self, weak service] in
+            var settled: Set<TaskAttachment.ID> = []
+            var delay = Duration.zero
+            while !Task.isCancelled {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self, let service, self.firebaseSync === service else { return }
+                delay = interval
+                for attachment in self.boards.flatMap(\.openTasks).flatMap(\.attachments)
+                where !settled.contains(attachment.id) {
+                    do {
+                        if try await service.syncAttachment(attachment) { settled.insert(attachment.id) }
+                    } catch FirebaseSyncService.AttachmentUploadError.tooLarge {
+                        settled.insert(attachment.id)
+                    } catch {
+                        delay = interval * 12 // Offline, signed out, or the database rule is missing.
+                        break
+                    }
+                }
+            }
+        }
     }
 
     private func beginFirebaseFallback(_ service: FirebaseSyncService) {
@@ -617,6 +718,7 @@ final class TaskBoardStore {
         firebaseSync?.stop()
         firebaseSync = nil
         firebaseFallbackTask?.cancel()
+        attachmentSyncTask?.cancel()
         supabaseFallbackTask?.cancel()
         supabaseSync = nil
         await startPreferredCloudSync()
@@ -739,25 +841,14 @@ final class TaskBoardStore {
     }
 
 #if os(macOS)
-    private var suppressesUndo = false
     @ObservationIgnored var undoManagerProvider: @MainActor () -> UndoManager? = {
         NSApp?.keyWindow?.undoManager ?? NSApp?.mainWindow?.undoManager
-    }
-
-    /// Runs automatic changes, such as a settled T3 thread moving its task,
-    /// without adding them to the user's undo history.
-    func withoutUndo(_ body: () -> Void) {
-        let previous = suppressesUndo
-        suppressesUndo = true
-        defer { suppressesUndo = previous }
-        body()
     }
 
     /// Registers with the key window's undo manager, the same stack text
     /// fields use, so ⌘Z after adding a task removes the task first.
     private func registerUndo(_ name: String, before: TaskBoardSnapshot, after: TaskBoardSnapshot) {
-        guard !suppressesUndo,
-              before.cloudRepresentation != after.cloudRepresentation,
+        guard before.cloudRepresentation != after.cloudRepresentation,
               let manager = undoManagerProvider() else { return }
         manager.registerUndo(withTarget: self) { store in
             MainActor.assumeIsolated {

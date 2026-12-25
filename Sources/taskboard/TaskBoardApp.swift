@@ -98,17 +98,18 @@ struct TaskBoardApp: App {
                 .preferredColorScheme(preferredColorScheme)
                 .task {
                     QuickCaptureController.shared.configure(store: store)
-                    T3RunMonitor.shared.onSettled = { [store] run in
-                        store.withoutUndo {
-                            store.moveTask(taskID: run.taskID, in: run.boardID, to: .done)
-                        }
-                    }
-                    T3RunMonitor.shared.startPolling()
+                    AppUpdater.shared.startChecking()
                 }
         }
         .defaultSize(width: 390, height: 700)
         .windowResizability(.contentMinSize)
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button(AppUpdater.shared.actionTitle) { AppUpdater.shared.checkOrInstall() }
+                    .disabled(AppUpdater.shared.isBusy)
+            }
+        }
 
         Window("Quick Capture", id: SceneID.quickCaptureWindow) {
             QuickCaptureWindowView(controller: QuickCaptureController.shared)

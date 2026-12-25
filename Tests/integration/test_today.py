@@ -159,6 +159,78 @@ class TodayTests(unittest.TestCase):
         self.assertEqual(task['title'], 'Renamed on Mac')
         self.assertEqual(task['plannedFor'], '2026-10-31')
 
+    def queue_client(self):
+        """An agent client whose cloud is self.snapshot."""
+        first, second = self.snapshot['boards'][1]['tasks']
+        self.snapshot['boards'][1]['folderPath'] = '/repo'
+        first['queuedAt'], second['queuedAt'] = 20, 10
+        first['attachments'] = [{'id': 'aa', 'fileName': '../shot.png', 'path': '/missing/shot.png'}]
+        client = agent.AgentClient.__new__(agent.AgentClient)
+        client.url, client.attachment_url = 'snapshot-url', 'image-url/{}'
+        client.read = lambda: ({'payload': copy.deepcopy(self.snapshot)}, 'etag')
+        self.images, self.conflicts = {}, []
+
+        def request(url, method='GET', body=None, headers=None):
+            if method == 'GET':
+                return self.images.get(url), {}
+            if self.conflicts:
+                self.conflicts.pop()()
+                raise RuntimeError('Firebase HTTP 412')
+            self.snapshot = body['payload']
+            return body, {}
+        original = agent.request_json
+        agent.request_json = request
+        self.addCleanup(setattr, agent, 'request_json', original)
+        return client
+
+    def task(self, identifier):
+        return agent.find_task(self.snapshot, identifier)[1]
+
+    def test_queue_claims_oldest_first_with_project(self):
+        client = self.queue_client()
+        entry = agent.claim(client, self.temp.name)
+        self.assertEqual(entry['id'], 'other')
+        self.assertEqual((entry['project']['board'], entry['project']['folderPath'], entry['project']['t3ProjectID']),
+                         ('Project', '/repo', 't3-original'))
+        self.assertEqual(self.task('other')['statusOverride'], 'running')
+        self.assertNotIn('queuedAt', self.task('other'))
+        self.assertEqual(agent.claim(client, self.temp.name)['id'], 'task')
+        self.assertIsNone(agent.claim(client, self.temp.name))
+        with self.assertRaises(ValueError):
+            agent.claim(client, self.temp.name, 'task')
+
+    def test_queue_release_and_finish(self):
+        client = self.queue_client()
+        agent.claim(client, self.temp.name, 'TASK')
+        for command, lane, waiting in (('release', None, ['other', 'task']), ('finish', 'done', ['other'])):
+            client.mutate(lambda snapshot: agent.apply_command(snapshot, Namespace(command=command, task='task'), '', ''))
+            self.assertEqual(self.task('task').get('statusOverride'), lane)
+            self.assertEqual([task['id'] for _, task in agent.queued(self.snapshot)], waiting)
+
+    def test_queue_skips_tasks_started_or_completed_by_hand(self):
+        self.queue_client()
+        self.task('task')['statusOverride'], self.task('other')['isCompleted'] = 'running', True
+        self.assertEqual(agent.queued(self.snapshot), [])
+
+    def test_claim_downloads_images_and_reports_missing_ones(self):
+        client = self.queue_client()
+        images = Path(self.temp.name) / 'images'
+        self.assertIsNone(agent.claim(client, images, 'task')['attachments'][0]['path'])
+        self.task('task').update(queuedAt=1, statusOverride=None)
+        self.images['image-url/AA'] = {'fileName': 'shot.png', 'data': 'cG5n'}
+        path = Path(agent.claim(client, images, 'task')['attachments'][0]['path'])
+        self.assertEqual(path, (images / 'task' / 'shot.png').resolve())  # Never outside the folder.
+        self.assertEqual(path.read_bytes(), b'png')
+
+    def test_claim_lost_to_another_agent_takes_the_next_task(self):
+        client = self.queue_client()
+
+        def other_agent_claims():
+            self.task('other').pop('queuedAt')
+            self.task('other')['statusOverride'] = 'running'
+        self.conflicts.append(other_agent_claims)
+        self.assertEqual(agent.claim(client, self.temp.name)['id'], 'task')
+
 
 if __name__ == '__main__':
     unittest.main()

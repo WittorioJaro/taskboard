@@ -1,4 +1,3 @@
-import AppKit
 import CryptoKit
 import Foundation
 import Security
@@ -9,46 +8,12 @@ struct T3Project: Identifiable, Hashable, Sendable {
     let workspaceRoot: String
 }
 
-struct T3ModelOption: Identifiable, Hashable, Sendable {
-    let instanceID: String
-    let model: String
-    let providerName: String
-    let modelLabel: String
-    let accentHex: String?
-
-    var id: String { "\(instanceID)/\(model)" }
-    var displayTitle: String { "\(modelLabel) · \(providerName)" }
-}
-
-struct T3ThreadState: Equatable, Sendable {
-    let threadID: String
-    let status: String
-    let settled: Bool
-    let archived: Bool
-    let pendingRequestCount: Int
-}
-
-struct T3LaunchReceipt: Equatable, Sendable {
-    let threadID: String
-    let status: String?
-    /// T3's own `t3-thread://` reference. Pasted into another thread, T3 shows
-    /// it as a thread chip and agents can resolve it directly.
-    var link: String? = nil
-}
-
-struct T3FavoriteModel: Equatable, Sendable {
-    let instanceID: String
-    let model: String
-}
-
 enum T3CodeError: LocalizedError, Equatable {
     case serverUnavailable(String)
     case cliMissing
     case authorizationFailed(String)
     case toolFailed(String)
     case invalidResponse(String)
-    case boardNotLinked
-    case threadNotFound(String)
 
     var errorDescription: String? {
         switch self {
@@ -62,10 +27,6 @@ enum T3CodeError: LocalizedError, Equatable {
             message
         case let .invalidResponse(message):
             "T3 Code returned an unexpected response: \(message)"
-        case .boardNotLinked:
-            "Link this board to a T3 Code project first."
-        case let .threadNotFound(threadID):
-            "The T3 thread \(threadID) no longer exists."
         }
     }
 }
@@ -96,45 +57,6 @@ enum T3Environment {
         }
         return URL(string: "http://127.0.0.1:3773")!
     }
-
-    static func environmentID() -> String? {
-        let url = userData.appendingPathComponent("environment-id")
-        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
-    }
-
-    /// Server and provider settings, including provider accent colours.
-    static func settingsData() -> Data? {
-        try? Data(contentsOf: userData.appendingPathComponent("settings.json"))
-    }
-
-    /// Client settings, where T3 Code persists starred model favourites.
-    static func clientSettingsData() -> Data? {
-        try? Data(contentsOf: userData.appendingPathComponent("client-settings.json"))
-    }
-
-    /// T3 percent-encodes both path segments in its own deep links; launched
-    /// thread ids contain a colon (`mcp:…`), so encode them the same way.
-    static func threadURL(_ threadID: String) -> URL? {
-        guard let environmentID = environmentID() else { return nil }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
-        guard let environment = environmentID.addingPercentEncoding(withAllowedCharacters: allowed),
-              let thread = threadID.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
-        return URL(string: "t3code://threads/\(environment)/\(thread)")
-    }
-
-    /// The `t3-thread://` link T3 uses to reference a thread from another one.
-    static func threadLink(_ threadID: String) -> String? {
-        environmentID().map { "<t3-thread://v2/\($0)/\(threadID)>" }
-    }
-
-    @MainActor
-    static func openThread(_ threadID: String) {
-        if let url = threadURL(threadID) {
-            NSWorkspace.shared.open(url)
-        }
-    }
 }
 
 /// Pure decoding of T3 payloads, kept separate so it can be tested without a server.
@@ -145,62 +67,6 @@ enum T3Parsing {
         return URL(string: origin)
     }
 
-    /// Reads favourites from either settings layout: a root-level `favorites`
-    /// array or one nested under `settings`, as `client-settings.json` may store it.
-    static func favorites(fromSettings data: Data) -> [T3FavoriteModel] {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let favorites = object["favorites"] as? [[String: Any]]
-                ?? (object["settings"] as? [String: Any])?["favorites"] as? [[String: Any]]
-        else { return [] }
-        var seen = Set<String>()
-        return favorites.compactMap { entry in
-            guard let instanceID = entry["provider"] as? String ?? entry["instanceId"] as? String,
-                  let model = entry["model"] as? String,
-                  seen.insert("\(instanceID)/\(model)").inserted else { return nil }
-            return T3FavoriteModel(instanceID: instanceID, model: model)
-        }
-    }
-
-    static func providerAccents(fromSettings data: Data) -> [String: String] {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let instances = object["providerInstances"] as? [String: [String: Any]] else { return [:] }
-        return instances.compactMapValues { $0["accentColor"] as? String }
-    }
-
-    /// Joins the favourites from settings with the live catalog's display names.
-    /// Favourites whose provider is not in the catalog (disabled or removed) are dropped;
-    /// a model the catalog does not list keeps its raw id so custom models still work.
-    static func modelOptions(
-        favorites: [T3FavoriteModel],
-        capabilities: [String: Any]?,
-        accents: [String: String] = [:]
-    ) -> [T3ModelOption] {
-        let providers = capabilities?["providers"] as? [[String: Any]]
-        return favorites.compactMap { favorite in
-            guard let providers else {
-                return T3ModelOption(
-                    instanceID: favorite.instanceID,
-                    model: favorite.model,
-                    providerName: favorite.instanceID,
-                    modelLabel: favorite.model,
-                    accentHex: accents[favorite.instanceID]
-                )
-            }
-            guard let provider = providers.first(where: {
-                $0["providerInstanceId"] as? String == favorite.instanceID
-            }) else { return nil }
-            let models = provider["models"] as? [[String: Any]] ?? []
-            let label = models.first(where: { $0["id"] as? String == favorite.model })?["label"] as? String
-            return T3ModelOption(
-                instanceID: favorite.instanceID,
-                model: favorite.model,
-                providerName: provider["displayName"] as? String ?? favorite.instanceID,
-                modelLabel: label ?? favorite.model,
-                accentHex: accents[favorite.instanceID]
-            )
-        }
-    }
-
     static func projects(from payload: [String: Any]) -> [T3Project] {
         let items = payload["projects"] as? [[String: Any]] ?? []
         return items.compactMap { item in
@@ -209,35 +75,6 @@ enum T3Parsing {
                   let title = item["title"] as? String else { return nil }
             return T3Project(id: id, title: title, workspaceRoot: item["workspaceRoot"] as? String ?? "")
         }
-    }
-
-    static func threadState(from payload: [String: Any]) -> T3ThreadState? {
-        guard let thread = payload["thread"] as? [String: Any],
-              let threadID = thread["threadId"] as? String else { return nil }
-        return T3ThreadState(
-            threadID: threadID,
-            status: thread["status"] as? String ?? "idle",
-            settled: thread["settled"] as? Bool ?? false,
-            archived: thread["archived"] as? Bool ?? false,
-            pendingRequestCount: thread["pendingRequestCount"] as? Int ?? 0
-        )
-    }
-
-    /// The first line of the task, as `t3 thread start` titles its threads.
-    static func threadTitle(from text: String) -> String {
-        let firstLine = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-        let line = firstLine.trimmingCharacters(in: .whitespaces)
-        return line.count > 80 ? String(line.prefix(79)).trimmingCharacters(in: .whitespaces) + "…" : line
-    }
-
-    static func launchReceipt(from payload: [String: Any]) -> T3LaunchReceipt? {
-        guard let threadID = payload["threadId"] as? String else { return nil }
-        return T3LaunchReceipt(
-            threadID: threadID,
-            status: payload["status"] as? String,
-            link: payload["link"] as? String
-        )
     }
 
     /// The CLI prints the pairing JSON on stdout; Electron may add log lines around it.
@@ -325,7 +162,6 @@ actor T3CodeClient {
     private var mcpSessionID: String?
     private var sessionTask: Task<Void, Error>?
     private var nextRequestID = 1
-    private var cachedCapabilities: [String: Any]?
 
     init(urlSession: URLSession = .shared) {
         self.urlSession = urlSession
@@ -344,139 +180,6 @@ actor T3CodeClient {
             cursor = page["nextCursor"] as? Int
         } while cursor != nil
         return projects
-    }
-
-    func favoriteModels() async throws -> [T3ModelOption] {
-        let settings = T3Environment.settingsData()
-        let clientFavorites = T3Environment.clientSettingsData().map(T3Parsing.favorites(fromSettings:)) ?? []
-        let favorites = clientFavorites.isEmpty
-            ? settings.map(T3Parsing.favorites(fromSettings:)) ?? []
-            : clientFavorites
-        let accents = settings.map(T3Parsing.providerAccents(fromSettings:)) ?? [:]
-        guard !favorites.isEmpty else { return [] }
-        let capabilities: [String: Any]?
-        do {
-            capabilities = try await callTool("orchestrator_capabilities", arguments: [:])
-            cachedCapabilities = capabilities
-        } catch {
-            capabilities = cachedCapabilities
-            if capabilities == nil { throw error }
-        }
-        return T3Parsing.modelOptions(favorites: favorites, capabilities: capabilities, accents: accents)
-    }
-
-    /// Follows T3's `t3_thread_launch` contract: a stable `clientRequestId`, so a
-    /// retry after a lost reply returns the same thread instead of a second one,
-    /// then a `t3_thread_read` to confirm the thread exists before reporting it.
-    func launchThread(
-        projectID: String,
-        title: String,
-        prompt: String,
-        attachments: [TaskAttachment],
-        model: T3ModelOption,
-        clientRequestID: String = UUID().uuidString
-    ) async throws -> T3LaunchReceipt {
-        var arguments: [String: Any] = [
-            "projectId": projectID,
-            "title": T3Parsing.threadTitle(from: title),
-            "clientRequestId": clientRequestID,
-            "message": prompt,
-            "modelSelection": ["instanceId": model.instanceID, "model": model.model],
-            "runtimeMode": "full-access",
-            "interactionMode": "default",
-        ]
-        let uploaded = try await uploadAttachments(attachments)
-        if !uploaded.isEmpty { arguments["attachments"] = uploaded }
-
-        let payload: [String: Any]
-        do {
-            payload = try await callTool("t3_thread_launch", arguments: arguments)
-        } catch T3CodeError.serverUnavailable, T3CodeError.invalidResponse {
-            // The launch may have committed before the reply was lost.
-            payload = try await callTool("t3_thread_launch", arguments: arguments)
-        }
-        guard var receipt = T3Parsing.launchReceipt(from: payload) else {
-            throw T3CodeError.invalidResponse("t3_thread_launch returned no thread id.")
-        }
-        do {
-            let state = try await threadState(threadID: receipt.threadID)
-            receipt = T3LaunchReceipt(threadID: state.threadID, status: state.status,
-                                      link: receipt.link ?? T3Environment.threadLink(state.threadID))
-        } catch T3CodeError.threadNotFound {
-            throw T3CodeError.toolFailed("T3 Code accepted the task but did not create its thread. Try sending it again.")
-        } catch {
-            // A transient read failure; the monitor's next poll checks again.
-            if receipt.link == nil { receipt.link = T3Environment.threadLink(receipt.threadID) }
-        }
-        // Give it a real title like threads started in T3, so it is easy to
-        // find and refer to by name. Cosmetic: never fail the send over it.
-        _ = try? await callTool("t3_thread_update", arguments: [
-            "action": "regenerate_title",
-            "threadId": receipt.threadID,
-        ])
-        return receipt
-    }
-
-    func threadState(threadID: String) async throws -> T3ThreadState {
-        let payload: [String: Any]
-        do {
-            payload = try await callTool("t3_thread_read", arguments: [
-                "threadId": threadID,
-                "limit": 1,
-                "maxCharsPerItem": 1,
-            ])
-        } catch let T3CodeError.toolFailed(message) where message.localizedCaseInsensitiveContains("not found") {
-            throw T3CodeError.threadNotFound(threadID)
-        }
-        guard let state = T3Parsing.threadState(from: payload) else {
-            throw T3CodeError.invalidResponse("t3_thread_read returned no thread.")
-        }
-        return state
-    }
-
-    // MARK: Attachments
-
-    private func uploadAttachments(_ attachments: [TaskAttachment]) async throws -> [[String: Any]] {
-        var uploaded: [[String: Any]] = []
-        for attachment in attachments {
-            let url = URL(fileURLWithPath: attachment.path)
-            guard let mimeType = Self.imageMimeType(for: url),
-                  let data = try? Data(contentsOf: url), !data.isEmpty else { continue }
-            let metadata: [String: Any] = [
-                "type": "image",
-                "name": attachment.fileName,
-                "mimeType": mimeType,
-                "sizeBytes": data.count,
-            ]
-            let prepared = try await callTool("t3_attachment_prepare_upload", arguments: ["upload": metadata])
-            guard let attachmentID = prepared["attachmentId"] as? String,
-                  let relativeURL = prepared["relativeUrl"] as? String,
-                  let uploadURL = URL(string: relativeURL, relativeTo: T3Environment.serverOrigin()) else {
-                throw T3CodeError.invalidResponse("t3_attachment_prepare_upload returned no upload URL.")
-            }
-            var request = URLRequest(url: uploadURL)
-            request.httpMethod = "POST"
-            request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-            if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-            let (_, response) = try await urlSession.upload(for: request, from: data)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw T3CodeError.toolFailed("T3 Code rejected the attachment \(attachment.fileName).")
-            }
-            var reference = metadata
-            reference["id"] = attachmentID
-            uploaded.append(reference)
-        }
-        return uploaded
-    }
-
-    private static func imageMimeType(for url: URL) -> String? {
-        switch url.pathExtension.lowercased() {
-        case "png": "image/png"
-        case "jpg", "jpeg": "image/jpeg"
-        case "gif": "image/gif"
-        case "webp": "image/webp"
-        default: nil
-        }
     }
 
     // MARK: MCP transport
@@ -599,8 +302,7 @@ actor T3CodeClient {
 
     /// OAuth 2.1 authorization-code flow with PKCE against T3's MCP authorization
     /// server. The approval step uses a one-time pairing code from the local CLI,
-    /// so it completes without a browser and grants full access (agents can run
-    /// without stopping for approvals).
+    /// so it completes without a browser.
     private func authorize() async throws -> String {
         let origin = T3Environment.serverOrigin()
         let resource = origin.appendingPathComponent("mcp").absoluteString

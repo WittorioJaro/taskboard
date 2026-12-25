@@ -260,7 +260,7 @@ final class QuickCaptureController: NSObject, ObservableObject {
         }
     }
 
-    func submitDirectlyToT3() {
+    func submitToQueue() {
         let prompt = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
             focusSeed += 1
@@ -282,15 +282,10 @@ final class QuickCaptureController: NSObject, ObservableObject {
         syncBoards()
         closeCaptureWindow()
 
-        guard store.board(for: board.id)?.t3ProjectID != nil else {
-            // Unlinked boards keep the task; it can be sent from its row once linked.
-            return
-        }
-        Task { @MainActor in
-            let catalog = T3Catalog.shared
-            if catalog.models.isEmpty { await catalog.refreshModels() }
-            guard let model = T3Dispatch.preferredModel(from: catalog.models) else { return }
-            T3Dispatch.send(taskID: taskID, boardID: board.id, model: model, store: store)
+        // Boards without a project hold personal tasks, so capturing one there
+        // only adds it. Its row can still queue it.
+        if let board = store.board(for: board.id), board.t3ProjectID != nil || !board.folderPath.isEmpty {
+            store.queueTask(taskID: taskID, in: board.id)
         }
     }
 
@@ -313,9 +308,7 @@ final class QuickCaptureController: NSObject, ObservableObject {
     }
 
     func pasteAttachment() {
-        if let attachment = TaskAttachmentStore.pasteImage() {
-            draftAttachments.append(attachment)
-        }
+        TaskPasteboard.paste(title: &draftTitle, attachments: &draftAttachments)
         focusSeed += 1
     }
 
@@ -429,9 +422,9 @@ struct QuickCaptureWindowView: View {
                             controller.cycleBoardSelection(reverse: keyPress.modifiers.contains(.shift))
                             return .handled
                         }
-                        .taskSubmitBehavior(onSubmit: controller.submitDirectlyToT3)
+                        .taskSubmitBehavior(onSubmit: controller.submitToQueue)
                         .onKeyPress("v", phases: [.down]) { keyPress in
-                            guard keyPress.modifiers == .command, TaskAttachmentStore.hasImageOnPasteboard else {
+                            guard keyPress.modifiers == .command, TaskPasteboard.hasImage() else {
                                 return .ignored
                             }
                             controller.pasteAttachment()
@@ -498,15 +491,17 @@ struct QuickCaptureWindowView: View {
                         .buttonStyle(.plain)
                         .help("Paste image from clipboard (⌘V)")
 
-                        Button(action: controller.submitDirectlyToT3) {
-                            T3Glyph(size: 18, tint: .primary)
+                        Button(action: controller.submitToQueue) {
+                            Image(systemName: "tray.and.arrow.down")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.primary)
                             .frame(width: 46, height: 46)
                             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .disabled(isSubmitDisabled)
                         .opacity(isSubmitDisabled ? 0.45 : 1)
-                        .help("Add and send to T3 Code with your last-used favourite (Return)")
+                        .help("Add to taskboard and queue it for your agent if the board has a project (Return)")
                         .keyboardShortcut(.return, modifiers: [])
 
                         Button(action: controller.submitTask) {

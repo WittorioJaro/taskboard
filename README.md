@@ -2,13 +2,7 @@
 
 A small, local-first task manager for macOS, with an optional installable iPhone web app.
 
-taskboard is designed for fast capture and a quiet workflow: create boards, move tasks between Todo, Running, and Done, and hand any task to a coding agent in [T3 Code](https://github.com/pingdotgg/t3code) with one click. taskboard tracks the T3 thread and moves the task to Done once you settle it. The Mac app works entirely offline. Firebase sync is optional and only needed if you want the iPhone PWA and Mac app to share data.
-
-<p align="center">
-  <img src="docs/media/taskboard-t3-demo.gif" alt="Sending a taskboard task to T3 Code: pick a favourite model, the task moves to Running, and it moves to Done once the thread is settled" width="460">
-</p>
-
-<p align="center"><a href="docs/media/taskboard-t3-demo.mp4">Watch the full-quality video</a></p>
+taskboard is designed for fast capture and a quiet workflow: create boards, move tasks between Todo, Running, and Done, and add any task to a queue that your coding agent works through. The Mac app works entirely offline. Firebase sync is optional and only needed if you want the iPhone PWA and Mac app to share data.
 
 ## Features
 
@@ -21,8 +15,9 @@ taskboard is designed for fast capture and a quiet workflow: create boards, move
 - Menu bar companion for open tasks
 - Global Quick Capture window with a configurable shortcut
 - Boards linked to T3 Code projects
-- One-click sends to T3 Code using your favourite models
-- Background monitoring that moves tasks to Done when their T3 thread is settled
+- One-click agent queue that carries each task's project and images
+- Images that sync between devices and copy along with their task
+- One-click updates from GitHub releases
 - Optional Firebase Realtime Database sync with an installable iPhone PWA
 - Offline storage on both Mac and iPhone
 
@@ -139,8 +134,8 @@ For the full migration and rollback sequence, see [`docs/firebase-migration.md`]
 ## Today and remote agents
 
 Use the sun button on a project task to include it in Today. The task stays in
-its original board, and Today shows its project label. T3 sends still use that
-project. Drag open Todo tasks within the Mac Today view to prioritize them.
+its original board, and Today shows its project label. Queued tasks still carry
+that project. Drag open Todo tasks within the Mac Today view to prioritize them.
 Existing tasks captured directly in Today stay as personal tasks; dated project
 selections expire after the selected day, leaving unfinished tasks in their
 project backlog.
@@ -149,8 +144,15 @@ Click **Set deadline** on a task to add an optional calendar date. Deadlines sta
 with the original task and appear in agent data, so the agent can account for
 overdue and upcoming work when planning Today.
 
-An agent can create tasks and submit an ordered daily selection using
-`scripts/taskboard-agent.py`. See [agent access and Today planning](./docs/remote-agent-access.md)
+**Agent on the same Mac:** `taskboard-cli` reads and edits taskboard directly
+through the app's local data file: add tasks, change lanes and deadlines, move
+tasks between boards, and plan Today. It needs no account, key or network, and
+changes show up in the open app within about 2 seconds. Setup, a ready-made
+agent instruction and the safety model are in
+[local agent access](./docs/local-agent-access.md).
+
+**Agent on another machine:** an agent can create tasks and submit an ordered
+daily selection through Firebase using `scripts/taskboard-agent.py`. See [agent access and Today planning](./docs/remote-agent-access.md)
 for scoped Firebase grants, commands, a suggested agent instruction, and the
 local Kindle dashboard integration. Recurring planning runs in the agent's own
 scheduler; that guide also covers deploying the phone app.
@@ -200,28 +202,70 @@ dashboard server and KOReader plugin are specific to my setup and aren't in this
 repository yet; see [agent access and Today planning](./docs/remote-agent-access.md#kindle-dashboard-integration)
 for the data contract they use.
 
-## T3 Code integration
+## Agent queue
 
-taskboard can hand tasks to coding agents running in [T3 Code](https://github.com/pingdotgg/t3code) on the same Mac.
+Click the tray button on a task, on the Mac or the web app, to queue it for your
+agent. Click again to take it back out. In Quick Capture, Return adds the task and
+queues it if the board has a project; ⌘Return only adds it.
 
-1. **Link a board to a project.** Use the **t3** button in the board header to pick a T3 Code project. A project whose folder matches the board's folder is suggested first. New boards can be linked when they are created.
-2. **Send a task.** Click the **t3** icon on a task and choose a model. The list comes from the favourites you starred in T3 Code; press 1–9 to pick by number. taskboard starts a new thread in the linked project with the task text and any image attachments, and moves the task to **Running**.
-3. **Follow it.** The task's icon shows whether the thread is running, needs input, or is ready for review. Click it to see the status or open the thread in T3 Code.
-4. **Finish it.** When you settle the thread in T3 Code, a background check (every 10 seconds) notices and moves the task to **Done**. Monitoring continues after taskboard restarts.
+An agent on a Mac running taskboard works through the queue with `taskboard-cli`,
+which ships inside the app:
 
-In Quick Capture, pressing Return adds the task and sends it straight to T3 Code with your last-used model, provided the board is linked.
+```bash
+ln -sf /Applications/taskboard.app/Contents/Resources/taskboard-cli ~/.local/bin/
+taskboard-cli claim             # next task with its project and images, or null
+taskboard-cli finish TASK_ID    # moves it to Done
+taskboard-cli release TASK_ID   # puts it back
+```
 
-How it connects:
+See [local agent access](./docs/local-agent-access.md#task-queue) for an
+instruction to give the agent. An agent on another machine can use Firebase
+instead; see [the remote guide](./docs/remote-agent-access.md#task-queue).
 
-- taskboard finds the running T3 Code server through `~/.t3/userdata/server-runtime.json` and talks to its local MCP endpoint.
-- The first time, it signs itself in using a one-time pairing code from the `t3` CLI. No browser step is required. The resulting token is stored at `~/Library/Application Support/taskboard/t3-mcp-token`, readable only by your user, and is renewed automatically when it expires or is revoked.
-- Threads are started in full-access mode, so agents can work without stopping for approval prompts. Treat sending a task like typing it into T3 Code yourself.
+Use the **t3** button in the board header to link a board to a T3 Code project.
+That also fills in the board's folder if it has none, so the agent knows where to
+work. Listing projects needs T3 Code running on the same Mac; taskboard signs in
+once with a pairing code from the `t3` CLI and stores the token at
+`~/Library/Application Support/taskboard/t3-mcp-token`. The queue itself does not
+need T3 Code.
 
-The integration needs T3 Code running locally. Task management itself does not depend on T3 Code.
+## Images
+
+Paste an image into a new task on the Mac, or add one on the web app by pasting it
+or with the image button. With Firebase sync, images of open tasks reach every
+device. This needs the current
+[`web/firebase/database.rules.json`](./web/firebase/database.rules.json) to be
+published. Each image can be up to 7 MB; the web app shrinks large photos first.
+
+Copying a task on the Mac copies its images too. Paste it into a chat app, a
+document, or another taskboard task to get the text and the images. Apps that
+take one picture per paste get several images stacked into one.
+
+## Updates
+
+taskboard checks GitHub for a new release when it starts and every six hours. When
+there is one, click **Update** in the window header, or **Check for Updates** in
+the taskboard menu or Settings. It verifies the download, replaces itself, and
+relaunches.
+
+To install the first version, run this in Terminal:
+
+```bash
+curl -fL https://github.com/WittorioJaro/taskboard/releases/latest/download/taskboard.zip -o /tmp/taskboard.zip
+osascript -e 'quit app "taskboard"'; sleep 2
+rm -rf /Applications/taskboard.app
+ditto -x -k /tmp/taskboard.zip /Applications && open /Applications/taskboard.app
+```
+
+Releases are signed ad hoc rather than notarized, so macOS blocks a copy downloaded
+with a browser. The commands above avoid that.
+
+To publish an update, raise the number in `VERSION`, merge it to `main`, then run
+`./scripts/release.sh` from a clean checkout of `main`.
 
 ## Data and privacy
 
-Without sync, task data never needs to leave the Mac. The native app stores its board snapshot at:
+Without sync, task data never needs to leave the Mac. The app contacts GitHub only to check for updates. The native app stores its board snapshot at:
 
 ```text
 ~/Library/Application Support/taskboard/boards.json
@@ -263,9 +307,11 @@ Sources/taskboard/
   SettingsView.swift          Appearance, sync, and app preferences
   TaskBoardStore.swift        State, task operations, and persistence
   Models.swift                Board, task, attachment, and theme models
-  T3CodeClient.swift          T3 Code MCP client, sign-in, and favourites
-  T3RunMonitor.swift          Background monitoring of launched T3 threads
-  T3SendPopover.swift         t3 button, model picker, and project linking
+  TaskQueueButton.swift       Adds a task to the agent queue
+  AttachmentSupport.swift     Image storage, copy and paste, and thumbnails
+  AppUpdater.swift            Updates from GitHub releases
+  T3CodeClient.swift          T3 Code MCP client, sign-in, and project list
+  T3ProjectLink.swift         Links a board to a T3 Code project
   FirebaseSyncService.swift   Preferred Mac authentication and snapshot sync
   SupabaseSyncService.swift   Legacy rollback sync
 web/
@@ -274,6 +320,8 @@ web/
   firebase/database.rules.json Database security rules
 scripts/
   build-app.sh                Release app bundle and signing script
+  release.sh                  Publishes a GitHub release for the in-app updater
+  taskboard-cli               Local agent tool, shipped inside the app
 iOS/                          Experimental legacy native iPhone source
 taskboard-ios.xcodeproj/      Experimental legacy CloudKit project
 ```

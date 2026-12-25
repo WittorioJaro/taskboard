@@ -11,6 +11,7 @@ import {
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { clearAttachmentCache, connectAttachments, uploadImage, useAttachmentURL } from "./attachments";
 import { deadlineLabel, isOverdue, parseDeadline } from "./deadlines";
 import { loadSnapshot, loadSyncBaseline, mergeRemoteSnapshot, saveSnapshot, saveSyncBaseline } from "./storage";
 import {
@@ -24,7 +25,7 @@ import {
   type FirebaseConfig,
   type SyncState,
 } from "./firebase";
-import { dayKey, displayBoard, newID, isTodayBoard, appleReferenceSeconds, themeFor, themes, type Snapshot, type TaskBoard, type TaskItem, type TaskStatus } from "./types";
+import { dayKey, displayBoard, isQueued, newID, isTodayBoard, appleReferenceSeconds, themeFor, themes, type Snapshot, type TaskAttachment, type TaskBoard, type TaskItem, type TaskStatus } from "./types";
 
 const laneOrder: TaskStatus[] = ["done", "running", "todo"];
 const laneMeta: Record<TaskStatus, { label: string; icon: string; empty: string; color: string }> = {
@@ -48,6 +49,10 @@ function App() {
   const [showNewBoard, setShowNewBoard] = useState(false);
   const [newBoardTitle, setNewBoardTitle] = useState("");
   const [quickTitle, setQuickTitle] = useState("");
+  const [quickImages, setQuickImages] = useState<TaskAttachment[]>([]);
+  const [uploadCount, setUploadCount] = useState(0);
+  const [entryError, setEntryError] = useState("");
+  const [openImage, setOpenImage] = useState<TaskAttachment | null>(null);
   const [activeTaskID, setActiveTaskID] = useState<string | null>(null);
   const [connectionVersion, setConnectionVersion] = useState(0);
   const [pendingUndo, setPendingUndo] = useState<ArchivedTask | null>(null);
@@ -152,6 +157,7 @@ function App() {
         return;
       }
 
+      connectAttachments({ database: client.database, ownerID: user.uid });
       const sync = new SnapshotSync(
         client,
         user.uid,
@@ -179,6 +185,7 @@ function App() {
 
     return () => {
       cancelled = true;
+      connectAttachments(null);
       syncRef.current?.stop();
       syncRef.current = null;
     };
@@ -230,9 +237,33 @@ function App() {
     });
   }, [beginLocalMutation, day]);
 
+  const queueTask = useCallback((taskID: string) => {
+    updateTask(taskID, (task) => isQueued(task)
+      ? { ...task, queuedAt: null }
+      : { ...task, statusOverride: null, queuedAt: appleReferenceSeconds() });
+    navigator.vibrate?.(12);
+  }, [updateTask]);
+
+  const addImages = useCallback(async (files: File[]) => {
+    const images = files.filter((file) => file.type.startsWith("image/"));
+    if (images.length === 0) return;
+    setEntryError("");
+    setUploadCount((count) => count + images.length);
+    for (const image of images) {
+      try {
+        const attachment = await uploadImage(image);
+        setQuickImages((current) => [...current, attachment]);
+      } catch (error) {
+        setEntryError(error instanceof Error ? error.message : "The image could not be added.");
+      } finally {
+        setUploadCount((count) => count - 1);
+      }
+    }
+  }, []);
+
   const addTask = useCallback(() => {
     const title = quickTitle.trim();
-    if (!title) return;
+    if (!title || uploadCount > 0) return;
     updateSelectedBoard((board) => ({
       ...board,
       tasks: [
@@ -244,13 +275,15 @@ function App() {
           isCompleted: false,
           statusOverride: null,
           completedAt: null,
-          attachments: [],
+          attachments: quickImages,
         },
       ],
     }));
     setQuickTitle("");
+    setQuickImages([]);
+    setEntryError("");
     navigator.vibrate?.(12);
-  }, [quickTitle, updateSelectedBoard]);
+  }, [quickImages, quickTitle, updateSelectedBoard, uploadCount]);
 
   const moveTask = useCallback(
     (taskID: string, status: TaskStatus) => {
@@ -283,7 +316,7 @@ function App() {
         ? {
             ...candidate,
             tasks: candidate.tasks.map((item) => item.id === taskID
-              ? { ...item, isCompleted: true, statusOverride: null, completedAt: appleReferenceSeconds() }
+              ? { ...item, isCompleted: true, statusOverride: null, completedAt: appleReferenceSeconds(), queuedAt: null }
               : item),
           }
         : candidate),
@@ -408,9 +441,30 @@ function App() {
         }}
       >
         <span className="spark">✦</span>
-        <input value={quickTitle} onChange={(event) => setQuickTitle(event.target.value)} placeholder="What needs doing?" />
-        <button type="submit" disabled={!quickTitle.trim()} aria-label="Add task">↑</button>
+        <input value={quickTitle} onChange={(event) => setQuickTitle(event.target.value)} placeholder="What needs doing?"
+          onPaste={(event) => void addImages(Array.from(event.clipboardData.files))} />
+        <label className="image-picker" title="Add images">
+          <ImageIcon />
+          <input type="file" accept="image/*" multiple aria-label="Add images" onChange={(event) => {
+            void addImages(Array.from(event.target.files ?? []));
+            event.target.value = "";
+          }} />
+        </label>
+        <button type="submit" disabled={!quickTitle.trim() || uploadCount > 0} aria-label="Add task">↑</button>
       </form>
+      {quickImages.length > 0 || uploadCount > 0 || entryError ? (
+        <div className="entry-images">
+          {quickImages.map((image) => (
+            <span key={image.id} className="entry-image">
+              <AttachmentThumbnail attachment={image} onOpen={setOpenImage} />
+              <button type="button" aria-label="Remove image"
+                onClick={() => setQuickImages((current) => current.filter((item) => item.id !== image.id))}>×</button>
+            </span>
+          ))}
+          {uploadCount > 0 ? <span className="entry-note" role="status">Uploading…</span> : null}
+          {entryError ? <span className="entry-note error" role="alert">{entryError}</span> : null}
+        </div>
+      ) : null}
 
       {isTodayBoard(selectedBoard) ? <p className="today-caption">Your priorities, with each task linked to its project.</p> : null}
 
@@ -439,6 +493,8 @@ function App() {
                 onRename={renameTask}
                 onDeadline={setDeadline}
                 onPlan={planTask}
+                onQueue={queueTask}
+                onOpenImage={setOpenImage}
                 sourceBoards={sourceBoards}
                 showsProject={isTodayBoard(selectedBoard)}
                 day={day}
@@ -457,6 +513,8 @@ function App() {
           <button type="button" onClick={undoArchive}>Undo</button>
         </div>
       ) : null}
+
+      {openImage ? <ImageViewer attachment={openImage} onClose={() => setOpenImage(null)} /> : null}
 
       {showConnection ? (
         <ConnectionSheet
@@ -496,12 +554,16 @@ const Lane = memo(function Lane({
   onRename,
   onDeadline,
   onPlan,
+  onQueue,
+  onOpenImage,
   sourceBoards,
   showsProject,
   day,
 }: {
   onDeadline: (id: string, dueDate: string | null) => void;
   onPlan: (id: string) => void;
+  onQueue: (id: string) => void;
+  onOpenImage: (attachment: TaskAttachment) => void;
   sourceBoards: Map<string, TaskBoard>;
   showsProject: boolean;
   day: string;
@@ -524,7 +586,7 @@ const Lane = memo(function Lane({
           <div className="empty-lane"><span>{meta.icon}</span>{meta.empty}</div>
         ) : (
           tasks.map((task) => <TaskCard key={task.id} task={task} onComplete={onComplete} onRename={onRename}
-            onPlan={onPlan} onDeadline={onDeadline} source={sourceBoards.get(task.id)} showsProject={showsProject} day={day} />)
+            onPlan={onPlan} onQueue={onQueue} onOpenImage={onOpenImage} onDeadline={onDeadline} source={sourceBoards.get(task.id)} showsProject={showsProject} day={day} />)
         )}
       </div>
     </section>
@@ -537,12 +599,16 @@ const TaskCard = memo(function TaskCard({
   onRename,
   onDeadline,
   onPlan,
+  onQueue,
+  onOpenImage,
   source,
   showsProject,
   day,
 }: {
   onDeadline: (id: string, dueDate: string | null) => void;
   onPlan: (id: string) => void;
+  onQueue: (id: string) => void;
+  onOpenImage: (attachment: TaskAttachment) => void;
   source?: TaskBoard;
   showsProject: boolean;
   day: string;
@@ -648,7 +714,18 @@ const TaskCard = memo(function TaskCard({
           <span aria-hidden="true">▦</span> {deadlineLabel(task.dueDate, day) ?? "Set deadline"}
         </button>}
       </div>
+      {task.attachments.length > 0 ? <div className="task-images">
+        {task.attachments.map((attachment) => <AttachmentThumbnail key={attachment.id} attachment={attachment} onOpen={onOpenImage} />)}
+      </div> : null}
       </div>
+      <button
+        className={`queue-button ${isQueued(task) ? "queued" : ""}`}
+        title={isQueued(task) ? "Queued for your agent" : "Add to agent queue"}
+        aria-label={isQueued(task) ? "Remove from agent queue" : "Add to agent queue"}
+        aria-pressed={isQueued(task)}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={() => onQueue(task.id)}
+      ><TrayIcon /></button>
       {source && !isTodayBoard(source) ? <button
         className={`today-button ${task.plannedFor === day ? "planned" : ""}`}
         aria-label={task.plannedFor === day ? "Remove from Today" : "Plan for Today"}
@@ -659,6 +736,39 @@ const TaskCard = memo(function TaskCard({
     </article>
   );
 });
+
+function AttachmentThumbnail({ attachment, onOpen }: { attachment: TaskAttachment; onOpen: (attachment: TaskAttachment) => void }) {
+  const url = useAttachmentURL(attachment);
+  return (
+    <button type="button" className="thumbnail" disabled={!url} aria-label={url ? "Open image" : "Image not synced yet"}
+      onPointerDown={(event) => event.stopPropagation()} onClick={() => onOpen(attachment)}>
+      {url ? <img src={url} alt="" draggable={false} /> : <ImageIcon />}
+    </button>
+  );
+}
+
+function ImageViewer({ attachment, onClose }: { attachment: TaskAttachment; onClose: () => void }) {
+  const url = useAttachmentURL(attachment);
+  useEffect(() => {
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [onClose]);
+  return (
+    <div className="image-viewer" role="dialog" aria-label="Image" onClick={onClose}>
+      {url ? <img src={url} alt="" onClick={(event) => event.stopPropagation()} /> : null}
+      <button type="button" autoFocus aria-label="Close" onClick={onClose}>×</button>
+    </div>
+  );
+}
+
+const TrayIcon = () => (
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v8m-3.5-3L12 11.5 15.500 8M3.500 13h4.300l1.700 3h5l1.700-3h4.300M6 8l-2.500 5v5.500a1.500 1.500 0 0 0 1.500 1.500h14a1.500 1.500 0 0 0 1.500-1.500V13L18 8" /></svg>
+);
+
+const ImageIcon = () => (
+  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.500" y="4.500" width="17" height="15" rx="2.500" /><circle cx="8.500" cy="9.500" r="1.500" /><path d="m4 17 5-4.500 3.500 3 3-2.500 5 4" /></svg>
+);
 
 function DragPreview({ task }: { task: TaskItem }) {
   return (
@@ -759,7 +869,7 @@ function ConnectionSheet({
             } catch { setMessage("That file is not a taskboard snapshot."); }
           }} /></label>
           <button className="text-button" onClick={exportSnapshot}>Export backup</button>
-          {existing ? <button className="text-button danger" onClick={() => { clearConfig(); window.location.reload(); }}>Disconnect</button> : null}
+          {existing ? <button className="text-button danger" onClick={() => { clearConfig(); void clearAttachmentCache().finally(() => window.location.reload()); }}>Disconnect</button> : null}
         </div>
       </section>
     </div>

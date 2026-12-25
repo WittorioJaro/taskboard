@@ -41,7 +41,7 @@ final class UndoTests: XCTestCase {
         try withStore([board]) { store, undo in
             step(undo) { store.markTaskDone(taskID: task.id, in: board.id) }
             // Another change lands later, e.g. a rename from the phone.
-            store.withoutUndo { store.renameTask(taskID: task.id, in: board.id, title: "Renamed on phone") }
+            withoutUndo(store) { store.renameTask(taskID: task.id, in: board.id, title: "Renamed on phone") }
             undo.undo()
             let restored = try XCTUnwrap(store.task(for: task.id, in: board.id))
             XCTAssertFalse(restored.isCompleted)
@@ -53,12 +53,20 @@ final class UndoTests: XCTestCase {
         let task = TaskItem(title: "Agent task")
         let board = TaskBoard(title: "Inbox", tasks: [task])
         try withStore([board]) { store, undo in
-            store.withoutUndo { store.moveTask(taskID: task.id, in: board.id, to: .done) }
+            withoutUndo(store) { store.moveTask(taskID: task.id, in: board.id, to: .done) }
             XCTAssertFalse(undo.canUndo)
         }
     }
 
     /// AppKit opens one undo group per event; mirror that for each action.
+    /// Stands in for an edit from sync, which never joins the undo history.
+    private func withoutUndo(_ store: TaskBoardStore, _ body: () -> Void) {
+        let provider = store.undoManagerProvider
+        store.undoManagerProvider = { nil }
+        defer { store.undoManagerProvider = provider }
+        body()
+    }
+
     private func step(_ undo: UndoManager, _ action: () -> Void) {
         undo.beginUndoGrouping()
         action()

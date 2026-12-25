@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""taskboard-cli: read and edit taskboard directly on this Mac.
+
+It edits the same local file the Mac app uses
+(~/Library/Application Support/taskboard/boards.json), coordinating writes via
+the shared exclusive lock (boards.json.lock) and atomic file replacement. The
+running app notices the change within about 2 seconds, merges external edits
+with its own saves, and syncs onward as usual. There is no network, account, or
+key involved.
+
+Every command except `guide` prints exactly one JSON object to stdout:
+  success: {"ok": true, ...}
+  failure: {"ok": false, "error": "...", "hint": "..."}   (exit code 1)
+
+Run `taskboard-cli guide` for a step-by-step guide written for agents.
+"""
+import argparse
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import time
+import uuid
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+DEFAULT_FILE = Path.home() / 'Library/Application Support/taskboard/boards.json'
+APPLE_EPOCH = 978307200  # The app stores dates as seconds since 2001-01-01 UTC.
+LANES = ('todo', 'running', 'done')
+IMAGE_WAIT_SECONDS = 30  # How long `claim` waits for the app to download images.
+THEMES = ('cobalt', 'mint', 'sunrise', 'rose', 'forest', 'slate')
+
+GUIDE = """\
+taskboard-cli — guide for agents
+================================
+
+taskboard is the user's task manager. Tasks live on BOARDS (projects such as
+"MatFil" or "Personal Stuff"). Inside a board every open task sits in one LANE:
+
+  todo     waiting to be started (default for new tasks)
+  running  being worked on right now
+  done     finished, still visible in the board's DONE lane
+
+"complete" is different from the done lane: it ticks the task off and hides it
+from the board (the app's checkmark button). Use `complete` when the user says
+a task is finished, unless they specifically ask for the Done lane.
+
+The special board "Today" is the daily plan. Project tasks are NOT moved into
+it. Instead a task is "planned for today" and appears there while staying in
+its own board. Use today-add / today-remove / today-set for that.
+
+Every task can have a DEADLINE (a calendar date, YYYY-MM-DD, no time).
+
+SAFETY & CONCURRENT EDITS
+-------------------------
+Write commands are ALWAYS safe to run directly — whether the taskboard Mac app
+is open, being edited by the user, syncing with phone/Kindle, closed, or
+invoked from an automated pipeline. Do NOT stop, hesitate, close the app,
+inspect boards.json directly, or build your own locking/conflict check.
+
+How edits are coordinated automatically:
+- Exclusive lock: every write acquires boards.json.lock (the same advisory
+  flock lock used by the Mac app and the Kindle integration), so concurrent
+  writers never interleave or clobber each other.
+- Fresh read + targeted patch: inside the lock, the CLI re-reads the latest
+  boards.json and updates only the requested fields; all other boards, tasks,
+  and unknown fields are preserved untouched.
+- Atomic save: writes go to a temp file, fsync, and atomically rename over
+  boards.json, so no reader ever sees a half-written file.
+- App merge & sync: the Mac app polls every ~2 seconds and also re-reads and
+  merges external changes against its baseline before every save, so concurrent
+  edits from the user, phone, Kindle, and CLI survive and sync onward.
+- Never edit boards.json directly — always use taskboard-cli commands.
+- Use today-add / today-remove for single-task plan changes without touching
+  the rest of today's plan; use today-set only when replacing the whole day's
+  priority list.
+
+OUTPUT CONTRACT
+---------------
+Every command (except `guide` / `--help`) prints one JSON object to stdout:
+  Success (exit 0): {"ok": true, ...}
+  Failure (exit 1): {"ok": false, "error": "...", "hint": "..."}
+
+A failed command leaves boards.json completely unchanged — read "error" and
+"hint", fix the command, and proceed. Already-applied changes (e.g. completing
+an already-completed task) succeed with "ok": true and "changed": "nothing ...".
+
+GOLDEN RULES
+------------
+1. Always look before you change: run `boards` or `tasks` first, copy the exact
+   task "id" from the output, and check for duplicates before `add-task`.
+   Never invent ids.
+2. A task id can be given in full or as its first 8 characters
+   (e.g. 43843C57). Board names are case-insensitive; a board id also works.
+3. Read the JSON reply. If "ok" is false, read "error" and "hint" and fix the
+   command. Do not retry the exact same failing command unchanged.
+4. Put titles or board names with spaces in quotes: --title "Call the bank".
+5. Dates: YYYY-MM-DD, the words today / tomorrow, a weekday name such as
+   friday (the next one; today counts), or +N for N days from today (+7).
+6. Only delete when the user explicitly asked for it.
+7. If several tasks match a search, use their board, lane, and deadline in the
+   JSON output to disambiguate; only ask the user if it is still ambiguous.
+
+READING
+-------
+  taskboard-cli boards                      list boards with task counts
+  taskboard-cli tasks                       all open tasks on all boards
+  taskboard-cli tasks --board MatFil        open tasks on one board
+  taskboard-cli tasks --lane running        only one lane
+  taskboard-cli tasks --search invoice      title contains text (any case)
+  taskboard-cli tasks --all                 also include completed tasks
+  taskboard-cli show TASK_ID                one task in detail
+  taskboard-cli today                       today's plan, in priority order
+  taskboard-cli deadlines                   open tasks with a deadline,
+                                            earliest first (overdue included)
+
+CHANGING TASKS
+--------------
+  taskboard-cli add-task --board MatFil --title "Finish exercise 3"
+  taskboard-cli add-task --board MatFil --title "Exam prep" --due 2026-12-01 --lane running --today
+  taskboard-cli rename TASK_ID "New title"
+  taskboard-cli deadline TASK_ID 2026-12-01      set a deadline
+  taskboard-cli deadline TASK_ID tomorrow
+  taskboard-cli deadline TASK_ID none            remove the deadline
+  taskboard-cli lane TASK_ID running             move to todo | running | done
+  taskboard-cli move TASK_ID --board "Personal Stuff"   move to another board
+  taskboard-cli complete TASK_ID                 tick off (hide as finished)
+  taskboard-cli reopen TASK_ID                   undo complete
+  taskboard-cli delete-task TASK_ID --confirm    permanently delete
+
+TODAY PLAN
+----------
+  taskboard-cli today-add TASK_ID               append to today's plan (keeps existing items)
+  taskboard-cli today-remove TASK_ID            remove one task from today's plan
+  taskboard-cli today-set ID1 ID2 ID3           replace the whole plan, in this
+                                                priority order (first = most
+                                                important); no ids clears it
+  All three accept --date YYYY-MM-DD to plan another day.
+
+TASK QUEUE
+----------
+The user queues tasks for you with the tray button. To work through them:
+
+  taskboard-cli claim                 take the next task (or one: claim TASK_ID)
+  taskboard-cli finish TASK_ID        work done: move it to the done lane
+  taskboard-cli release TASK_ID       could not do it: back to the end of the queue
+  taskboard-cli queue                 only list what is waiting
+
+`claim` moves the task to running, so no other agent gets it, and returns its
+title, "project" and "attachments". Work in project.folderPath if it is set and
+exists; otherwise find the project by its names. Open every attachment that has
+a "path": images are often half of the request. A null path comes with an
+"error"; tell the user about it. When "task" is null the queue is empty.
+
+BOARDS
+------
+  taskboard-cli add-board "New project"
+  taskboard-cli rename-board "Old name" "New name"
+
+EXAMPLE SESSION
+---------------
+  User: "move the bank task to running and give it a deadline on Friday"
+  1. taskboard-cli tasks --search bank
+     -> {"ok": true, "tasks": [{"id": "7F3A91C2-...", "title": "Call the bank", ...}]}
+  2. taskboard-cli lane 7F3A91C2 running
+  3. taskboard-cli deadline 7F3A91C2 friday
+  4. Tell the user what changed.
+"""
+
+
+class CLIError(Exception):
+    def __init__(self, message, hint=None):
+        super().__init__(message)
+        self.hint = hint
+
+
+# ---------------------------------------------------------------- file access
+
+def data_file():
+    return Path(os.environ.get('TASKBOARD_FILE', DEFAULT_FILE)).expanduser()
+
+
+def load(path):
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise CLIError(f'No taskboard data at {path}',
+                       'Open the taskboard app once so it creates its data file.') from None
+    except ValueError:
+        raise CLIError(f'{path} is not valid JSON', 'Do not edit the file by hand; ask the user.') from None
+    if not isinstance(data, dict) or not isinstance(data.get('boards'), list):
+        raise CLIError(f'{path} has an unexpected format', 'Do not edit the file by hand; ask the user.')
+    for board in data['boards']:
+        if not isinstance(board.get('tasks'), list):
+            board['tasks'] = []
+    return data
+
+
+def save(path, data):
+    # Atomic replace, so the app never reads a half-written file.
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.taskboard-cli-',
+                                     suffix='.json', delete=False, encoding='utf-8') as temp:
+        temporary = Path(temp.name)
+        try:
+            json.dump(data, temp, indent=2, sort_keys=True, ensure_ascii=False)
+            temp.write('\n')
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class Locked:
+    """Hold the app's advisory lock across read + edit + write.
+
+    The lock is on a sidecar file because boards.json's inode changes on every
+    atomic replace. The Mac app and the Kindle integration use the same lock.
+    """
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        lock_path = self.path.with_name(self.path.name + '.lock')
+        self.handle = open(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), 'r+')
+        fcntl.flock(self.handle, fcntl.LOCK_EX)
+        return load(self.path)
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()
+
+
+# ---------------------------------------------------------------- helpers
+
+def now_apple():
+    return time.time() - APPLE_EPOCH
+
+
+def today_key():
+    return date.today().isoformat()
+
+
+def parse_day(value, allow_none=False):
+    text = (value or '').strip().casefold()
+    if allow_none and text in ('none', 'clear', 'remove', ''):
+        return None
+    if text == 'today':
+        return today_key()
+    if text == 'tomorrow':
+        return (date.today() + timedelta(days=1)).isoformat()
+    weekdays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+    if text in weekdays:  # The next such day; today counts if it matches.
+        ahead = (weekdays.index(text) - date.today().weekday()) % 7
+        return (date.today() + timedelta(days=ahead)).isoformat()
+    if text.startswith('+') and text[1:].rstrip('d').isdigit():
+        return (date.today() + timedelta(days=int(text[1:].rstrip('d')))).isoformat()
+    try:
+        parsed = date.fromisoformat(text)
+        if parsed.isoformat() == text:
+            return text
+    except ValueError:
+        pass
+    raise CLIError(f'"{value}" is not a valid date',
+                   'Use YYYY-MM-DD (e.g. 2026-12-01), today, tomorrow, a weekday name such as friday, '
+                   'or +N for N days from today'
+                   + (', or none to remove the deadline.' if allow_none else '.'))
+
+
+def is_today_board(board):
+    return str(board.get('title', '')).strip().casefold() == 'today'
+
+
+def find_board(data, identifier):
+    wanted = identifier.strip().casefold()
+    matches = [b for b in data['boards'] if str(b.get('id', '')).casefold() == wanted]
+    if not matches:
+        matches = [b for b in data['boards'] if str(b.get('title', '')).strip().casefold() == wanted]
+    if len(matches) == 1:
+        return matches[0]
+    names = ', '.join(f'"{b.get("title")}"' for b in data['boards'])
+    if not matches:
+        raise CLIError(f'No board named "{identifier}"', f'Existing boards: {names}.')
+    raise CLIError(f'Several boards are named "{identifier}"', 'Use the board id from `taskboard-cli boards`.')
+
+
+def find_task(data, identifier):
+    wanted = identifier.strip().casefold()
+    if len(wanted) < 4:
+        raise CLIError(f'"{identifier}" is too short to be a task id',
+                       'Use the task id (or its first 8 characters) from `taskboard-cli tasks`.')
+    rows = [(b, t) for b in data['boards'] for t in b['tasks']]
+    matches = [r for r in rows if str(r[1].get('id', '')).casefold() == wanted]
+    if not matches:
+        matches = [r for r in rows if str(r[1].get('id', '')).casefold().startswith(wanted)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise CLIError(f'No task with id "{identifier}"',
+                       'Run `taskboard-cli tasks --search WORD` (add --all for completed tasks) and copy the id.')
+    raise CLIError(f'Task id "{identifier}" matches {len(matches)} tasks', 'Use more characters of the id.')
+
+
+def lane_of(task):
+    if task.get('isCompleted'):
+        return 'completed'
+    lane = task.get('statusOverride') or ('running' if task.get('isManuallyRunning') else 'todo')
+    return lane if lane in LANES else 'todo'
+
+
+def deadline_status(due, reference):
+    try:
+        days = (date.fromisoformat(due) - date.fromisoformat(reference)).days
+    except (TypeError, ValueError):
+        return None, None
+    return days, 'overdue' if days < 0 else 'dueToday' if days == 0 else 'upcoming'
+
+
+def describe(board, task, day=None):
+    day = day or today_key()
+    result = {
+        'id': task.get('id'),
+        'title': task.get('title'),
+        'board': 'Today (personal)' if is_today_board(board) else board.get('title'),
+        'boardID': board.get('id'),
+        'lane': lane_of(task),
+        'dueDate': task.get('dueDate'),
+        'plannedForToday': task.get('plannedFor') == day,
+    }
+    if task.get('dueDate') and not task.get('isCompleted'):
+        result['daysUntilDue'], result['deadlineStatus'] = deadline_status(task['dueDate'], day)
+    if task.get('plannedFor') and task.get('plannedFor') != day:
+        result['plannedFor'] = task['plannedFor']
+    if task.get('attachments'):
+        result['attachments'] = len(task['attachments'])
+    return result
+
+
+def insert_open(board, task):
+    """Open tasks go after other open tasks, before completed ones (like the app)."""
+    tasks = board['tasks']
+    at = next((i for i, other in enumerate(tasks) if other.get('isCompleted')), len(tasks))
+    tasks.insert(at, task)
+
+
+def ensure_today_board(data):
+    if not any(is_today_board(b) for b in data['boards']):
+        data['boards'].insert(0, new_board('Today', 'sunrise'))
+
+
+def new_board(title, theme=None):
+    return {'id': str(uuid.uuid4()).upper(), 'title': title, 'themeID': theme or 'cobalt',
+            'folderPath': '', 'createdAt': now_apple(), 'isExpanded': True, 'isPinned': False, 'tasks': []}
+
+
+def planned(data, day):
+    rows = [(b, t) for b in data['boards'] for t in b['tasks'] if t.get('plannedFor') == day]
+    return sorted(rows, key=lambda r: r[1].get('todayOrder') if isinstance(r[1].get('todayOrder'), int) else 10 ** 9)
+
+
+def renumber(data, day, ordered_tasks):
+    for b, t in planned(data, day):
+        if t not in ordered_tasks:
+            t.pop('plannedFor', None)
+            t.pop('todayOrder', None)
+    for order, task in enumerate(ordered_tasks):
+        task['plannedFor'], task['todayOrder'] = day, order
+
+
+def clean_title(value, what='Task'):
+    title = ' '.join((value or '').split())
+    if not title:
+        raise CLIError(f'{what} title cannot be empty', 'Pass a title in quotes, e.g. "Buy milk".')
+    return title
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_boards(data, args):
+    boards = []
+    for b in data['boards']:
+        open_tasks = [t for t in b['tasks'] if not t.get('isCompleted')]
+        counts = {lane: sum(1 for t in open_tasks if lane_of(t) == lane) for lane in LANES}
+        boards.append({'id': b.get('id'), 'title': b.get('title'), 'isTodayBoard': is_today_board(b),
+                       'open': len(open_tasks), **counts,
+                       'completed': len(b['tasks']) - len(open_tasks)})
+    return {'today': today_key(), 'boards': boards}
+
+
+def cmd_tasks(data, args):
+    boards = [find_board(data, args.board)] if args.board else data['boards']
+    search = (args.search or '').casefold()
+    rows = []
+    for b in boards:
+        for t in b['tasks']:
+            if t.get('isCompleted') and not args.all:
+                continue
+            if args.lane and lane_of(t) != args.lane:
+                continue
+            if search and search not in str(t.get('title', '')).casefold():
+                continue
+            rows.append(describe(b, t))
+    return {'today': today_key(), 'count': len(rows), 'tasks': rows}
+
+
+def cmd_show(data, args):
+    b, t = find_task(data, args.task)
+    detail = describe(b, t)
+    detail['createdAt'] = datetime.fromtimestamp(t['createdAt'] + APPLE_EPOCH).isoformat(timespec='minutes') \
+        if isinstance(t.get('createdAt'), (int, float)) else None
+    if t.get('completedAt'):
+        detail['completedAt'] = datetime.fromtimestamp(t['completedAt'] + APPLE_EPOCH).isoformat(timespec='minutes')
+    return {'today': today_key(), 'task': detail}
+
+
+def cmd_today(data, args):
+    day = parse_day(args.date) if args.date else today_key()
+    rows = planned(data, day)
+    personal = [(b, t) for b in data['boards'] if is_today_board(b) for t in b['tasks']
+                if not t.get('isCompleted') and t.get('plannedFor') != day]
+    return {'date': day,
+            'plan': [{'priority': i + 1, **describe(b, t, day)} for i, (b, t) in enumerate(rows)],
+            'personalCaptures': [describe(b, t, day) for b, t in personal]}
+
+
+def cmd_deadlines(data, args):
+    day = parse_day(args.date) if args.date else today_key()
+    rows = [describe(b, t, day) for b in data['boards'] for t in b['tasks']
+            if t.get('dueDate') and not t.get('isCompleted') and deadline_status(t['dueDate'], day)[0] is not None]
+    return {'date': day, 'tasks': sorted(rows, key=lambda r: r['dueDate'])}
+
+
+def cmd_add_task(data, args):
+    board = find_board(data, args.board)
+    task = {'id': str(uuid.uuid4()).upper(), 'title': clean_title(args.title), 'createdAt': now_apple(),
+            'isCompleted': False, 'attachments': []}
+    if args.due:
+        task['dueDate'] = parse_day(args.due)
+    if args.lane and args.lane != 'todo':
+        task['statusOverride'] = args.lane
+    insert_open(board, task)
+    if args.today:
+        ensure_today_board(data)
+        day = today_key()
+        renumber(data, day, [t for _, t in planned(data, day)] + [task])
+    return {'changed': 'added task', 'task': describe(board, task)}
+
+
+def cmd_rename(data, args):
+    b, t = find_task(data, args.task)
+    t['title'] = clean_title(args.title)
+    return {'changed': 'renamed task', 'task': describe(b, t)}
+
+
+def cmd_deadline(data, args):
+    b, t = find_task(data, args.task)
+    due = parse_day(args.due, allow_none=True)
+    if due is None:
+        t.pop('dueDate', None)
+    else:
+        t['dueDate'] = due
+    return {'changed': 'removed deadline' if due is None else 'set deadline', 'task': describe(b, t)}
+
+
+def cmd_lane(data, args):
+    b, t = find_task(data, args.task)
+    reopened = bool(t.get('isCompleted'))
+    if reopened:
+        b['tasks'].remove(t)
+        t['isCompleted'] = False
+        t.pop('completedAt', None)
+        insert_open(b, t)
+    t.pop('isManuallyRunning', None)
+    t['statusOverride'] = args.lane
+    if args.lane != 'todo':
+        t.pop('queuedAt', None)
+    return {'changed': f'moved to lane {args.lane}' + (' (task was completed; reopened it)' if reopened else ''),
+            'task': describe(b, t)}
+
+
+def cmd_move(data, args):
+    source, t = find_task(data, args.task)
+    target = find_board(data, args.board)
+    if target is source:
+        return {'changed': 'nothing (task is already on that board)', 'task': describe(source, t)}
+    source['tasks'].remove(t)
+    if t.get('isCompleted'):
+        target['tasks'].append(t)
+    else:
+        insert_open(target, t)
+    return {'changed': f'moved from board "{source.get("title")}" to "{target.get("title")}"',
+            'task': describe(target, t)}
+
+
+def cmd_complete(data, args):
+    b, t = find_task(data, args.task)
+    if t.get('isCompleted'):
+        return {'changed': 'nothing (already completed)', 'task': describe(b, t)}
+    b['tasks'].remove(t)
+    t['isCompleted'] = True
+    t['completedAt'] = now_apple()
+    t.pop('statusOverride', None)
+    t.pop('queuedAt', None)
+    t.pop('isManuallyRunning', None)
+    b['tasks'].append(t)
+    return {'changed': 'completed task', 'task': describe(b, t)}
+
+
+def queued(data):
+    rows = [(b, t) for b in data['boards'] for t in b['tasks']
+            if t.get('queuedAt') is not None and lane_of(t) == 'todo']
+    return sorted(rows, key=lambda r: r[1]['queuedAt'])
+
+
+def image_path(attachment):
+    """Where the app keeps this image; mirrors TaskAttachmentStore.localURL."""
+    folder = data_file().parent / 'attachments'
+    original = Path(attachment.get('path') or '').name
+    if original and (folder / original).is_file():
+        return folder / original
+    suffix = Path(attachment.get('fileName') or '').suffix.lower()
+    if suffix not in ('.png', '.jpg', '.jpeg', '.gif', '.webp'):
+        suffix = '.png'
+    return folder / f"{attachment['id'].lower()}{suffix}"
+
+
+def describe_queued(board, task):
+    result = describe(board, task)
+    result['project'] = {'board': board.get('title'), 'folderPath': board.get('folderPath') or None,
+                         't3ProjectID': board.get('t3ProjectID'), 't3ProjectTitle': board.get('t3ProjectTitle')}
+    result['attachments'] = []
+    for attachment in task.get('attachments') or []:
+        path = image_path(attachment)
+        found = path.is_file()
+        result['attachments'].append({'fileName': attachment.get('fileName'), 'path': str(path) if found else None,
+                                      **({} if found else {'error': 'The image has not synced to this Mac yet'})})
+    return result
+
+
+def cmd_queue(data, args):
+    return {'tasks': [describe_queued(b, t) for b, t in queued(data)]}
+
+
+def cmd_claim(data, args):
+    waiting = queued(data)
+    if args.task:
+        wanted = find_task(data, args.task)[1]
+        waiting = [row for row in waiting if row[1] is wanted]
+        if not waiting:
+            raise CLIError('That task is not in the queue', 'Run `taskboard-cli queue` to see what is waiting.')
+    if not waiting:
+        return {'changed': 'nothing (the queue is empty)', 'task': None}
+    b, t = waiting[0]
+    t.pop('queuedAt')
+    t['statusOverride'] = 'running'
+    return {'changed': 'claimed task (lane running)', 'task': describe_queued(b, t)}
+
+
+def wait_for_images(path, task_id):
+    """Sync may still be downloading images. Runs without the lock, so the app can save."""
+    deadline = time.monotonic() + IMAGE_WAIT_SECONDS
+    while True:
+        result = describe_queued(*find_task(load(path), task_id))
+        if all(a['path'] for a in result['attachments']) or time.monotonic() > deadline:
+            return result
+        time.sleep(1)
+
+
+def cmd_finish(data, args):
+    b, t = find_task(data, args.task)
+    if t.get('isCompleted'):
+        return {'changed': 'nothing (already completed)', 'task': describe(b, t)}
+    t.pop('queuedAt', None)
+    t['statusOverride'] = 'done'
+    return {'changed': 'finished task (lane done)', 'task': describe(b, t)}
+
+
+def cmd_release(data, args):
+    b, t = find_task(data, args.task)
+    if t.get('isCompleted'):
+        raise CLIError('That task is completed', 'Run `taskboard-cli reopen TASK_ID` first.')
+    t.pop('statusOverride', None)
+    t.pop('isManuallyRunning', None)
+    t['queuedAt'] = now_apple()
+    return {'changed': 'put task back in the queue', 'task': describe(b, t)}
+
+
+def cmd_reopen(data, args):
+    b, t = find_task(data, args.task)
+    if not t.get('isCompleted'):
+        return {'changed': 'nothing (task is not completed)', 'task': describe(b, t)}
+    b['tasks'].remove(t)
+    t['isCompleted'] = False
+    t.pop('completedAt', None)
+    t.pop('statusOverride', None)
+    insert_open(b, t)
+    return {'changed': 'reopened task (lane todo)', 'task': describe(b, t)}
+
+
+def cmd_delete_task(data, args):
+    if not args.confirm:
+        raise CLIError('Deleting needs --confirm',
+                       'Only delete when the user explicitly asked. Then add --confirm.')
+    b, t = find_task(data, args.task)
+    gone = describe(b, t)
+    b['tasks'].remove(t)
+    return {'changed': 'deleted task', 'task': gone}
+
+
+def plan_day(args):
+    return parse_day(args.date) if args.date else today_key()
+
+
+def cmd_today_add(data, args):
+    b, t = find_task(data, args.task)
+    if t.get('isCompleted'):
+        raise CLIError('Completed tasks cannot be planned', f'Run `taskboard-cli reopen {args.task}` first.')
+    day = plan_day(args)
+    ensure_today_board(data)
+    current = [task for _, task in planned(data, day) if task is not t]
+    renumber(data, day, current + [t])
+    return {'changed': f'added to plan for {day} at priority {len(current) + 1}', 'task': describe(b, t, day)}
+
+
+def cmd_today_remove(data, args):
+    b, t = find_task(data, args.task)
+    day = plan_day(args)
+    if t.get('plannedFor') != day:
+        return {'changed': f'nothing (task was not planned for {day})', 'task': describe(b, t, day)}
+    renumber(data, day, [task for _, task in planned(data, day) if task is not t])
+    return {'changed': f'removed from plan for {day}', 'task': describe(b, t, day)}
+
+
+def cmd_today_set(data, args):
+    day = plan_day(args)
+    rows = [find_task(data, value) for value in args.tasks]
+    ids = [t['id'] for _, t in rows]
+    if len(set(ids)) != len(ids):
+        raise CLIError('The same task is listed twice', 'List each task id once, most important first.')
+    done = [t['title'] for _, t in rows if t.get('isCompleted')]
+    if done:
+        raise CLIError(f'Completed tasks cannot be planned: {", ".join(done)}',
+                       'Leave them out, or reopen them first.')
+    if rows:
+        ensure_today_board(data)
+    renumber(data, day, [t for _, t in rows])
+    return {'changed': f'plan for {day} now has {len(rows)} task(s)',
+            'plan': [{'priority': i + 1, **describe(b, t, day)} for i, (b, t) in enumerate(rows)]}
+
+
+def cmd_add_board(data, args):
+    title = clean_title(args.title, 'Board')
+    if any(str(b.get('title', '')).strip().casefold() == title.casefold() for b in data['boards']):
+        raise CLIError(f'A board named "{title}" already exists', 'Use the existing board.')
+    used = {b.get('themeID') for b in data['boards']}
+    theme = next((t for t in THEMES if t not in used), THEMES[len(data['boards']) % len(THEMES)])
+    board = new_board(title, theme)
+    data['boards'].insert(0, board)
+    return {'changed': 'added board', 'board': {'id': board['id'], 'title': title}}
+
+
+def cmd_rename_board(data, args):
+    board = find_board(data, args.board)
+    title = clean_title(args.title, 'Board')
+    board['title'] = title
+    return {'changed': 'renamed board', 'board': {'id': board['id'], 'title': title}}
+
+
+READ_ONLY = {'boards': cmd_boards, 'tasks': cmd_tasks, 'show': cmd_show, 'today': cmd_today,
+             'deadlines': cmd_deadlines, 'queue': cmd_queue}
+WRITES = {'add-task': cmd_add_task, 'rename': cmd_rename, 'deadline': cmd_deadline, 'lane': cmd_lane,
+          'move': cmd_move, 'complete': cmd_complete, 'reopen': cmd_reopen, 'delete-task': cmd_delete_task,
+          'today-add': cmd_today_add, 'today-remove': cmd_today_remove, 'today-set': cmd_today_set,
+          'claim': cmd_claim, 'finish': cmd_finish, 'release': cmd_release,
+          'add-board': cmd_add_board, 'rename-board': cmd_rename_board}
+
+
+# ---------------------------------------------------------------- arguments
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise CLIError(message, 'Run `taskboard-cli guide` for every command with examples.')
+
+
+def build_parser():
+    parser = Parser(prog='taskboard-cli', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest='command', parser_class=Parser, metavar='COMMAND')
+    sub.add_parser('guide', help='print the agent guide (start here)')
+    sub.add_parser('boards', help='list boards with task counts')
+    p = sub.add_parser('tasks', help='list tasks')
+    p.add_argument('--board', help='board name (case-insensitive) or board id')
+    p.add_argument('--lane', choices=LANES, help='filter by lane')
+    p.add_argument('--search', help='substring match on task title (case-insensitive)')
+    p.add_argument('--all', action='store_true', help='include completed tasks')
+    sub.add_parser('show', help='show one task in detail').add_argument('task', help='task id (or 8-char prefix)')
+    sub.add_parser('today', help="show today's plan in priority order").add_argument('--date', help='plan date (default: today)')
+    sub.add_parser('deadlines', help='list open tasks with deadlines, earliest first').add_argument('--date', help='reference date (default: today)')
+    p = sub.add_parser('add-task', help='create a task (locked, atomic, safe while app is open)')
+    p.add_argument('--board', required=True, help='target board name or id')
+    p.add_argument('--title', required=True, help='task title')
+    p.add_argument('--due', help='deadline: YYYY-MM-DD, today, tomorrow, weekday, or +N')
+    p.add_argument('--lane', choices=LANES, help='initial lane (default: todo)')
+    p.add_argument('--today', action='store_true', help="also append it to today's plan")
+    p = sub.add_parser('rename', help='rename a task')
+    p.add_argument('task', help='task id (or 8-char prefix)'); p.add_argument('title', help='new title')
+    p = sub.add_parser('deadline', help='set or remove a deadline')
+    p.add_argument('task', help='task id (or 8-char prefix)')
+    p.add_argument('due', help='YYYY-MM-DD, today, tomorrow, weekday, +N, or none to remove')
+    p = sub.add_parser('lane', help='move task to todo/running/done')
+    p.add_argument('task', help='task id (or 8-char prefix)'); p.add_argument('lane', choices=LANES)
+    p = sub.add_parser('move', help='move task to another board')
+    p.add_argument('task', help='task id (or 8-char prefix)'); p.add_argument('--board', required=True, help='destination board name or id')
+    sub.add_parser('complete', help='tick a task off (hide as finished)').add_argument('task', help='task id (or 8-char prefix)')
+    sub.add_parser('reopen', help='undo complete and return task to todo').add_argument('task', help='task id (or 8-char prefix)')
+    p = sub.add_parser('delete-task', help='permanently delete a task (requires --confirm)')
+    p.add_argument('task', help='task id (or 8-char prefix)')
+    p.add_argument('--confirm', action='store_true', help='required confirmation flag')
+    p = sub.add_parser('today-add', help="append one task to today's plan without changing other planned tasks")
+    p.add_argument('task', help='task id (or 8-char prefix)'); p.add_argument('--date', help='plan date (default: today)')
+    p = sub.add_parser('today-remove', help="remove one task from today's plan without changing other planned tasks")
+    p.add_argument('task', help='task id (or 8-char prefix)'); p.add_argument('--date', help='plan date (default: today)')
+    p = sub.add_parser('today-set', help="replace the entire plan for a day in priority order (empty clears)")
+    p.add_argument('tasks', nargs='*', help='task ids in priority order (most important first)')
+    p.add_argument('--date', help='plan date (default: today)')
+    sub.add_parser('queue', help='list tasks waiting for an agent, longest-waiting first')
+    sub.add_parser('claim', help='take the next queued task and move it to running').add_argument(
+        'task', nargs='?', help='claim this queued task instead of the next one')
+    sub.add_parser('finish', help='move a claimed task to the done lane').add_argument('task', help='task id (or 8-char prefix)')
+    sub.add_parser('release', help='put a task back at the end of the queue').add_argument('task', help='task id (or 8-char prefix)')
+    sub.add_parser('add-board', help='create a board').add_argument('title', help='board title')
+    p = sub.add_parser('rename-board', help='rename an existing board')
+    p.add_argument('board', help='current board name or id'); p.add_argument('title', help='new board title')
+    return parser
+
+
+def run(argv):
+    args = build_parser().parse_args(argv)
+    if args.command in (None, 'guide'):
+        return None
+    path = data_file()
+    if args.command in READ_ONLY:
+        return READ_ONLY[args.command](load(path), args)
+    with Locked(path) as data:
+        result = WRITES[args.command](data, args)
+        if not str(result.get('changed', '')).startswith('nothing'):
+            save(path, data)
+    if args.command == 'claim' and result['task']:
+        result['task'] = wait_for_images(path, result['task']['id'])
+    return result
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv in ([], ['guide'], ['help'], ['--help'], ['-h'], ['help', 'guide']):
+        print(GUIDE)
+        return 0
+    if len(argv) == 2 and argv[0] == 'help':
+        argv = [argv[1], '--help']
+    try:
+        result = run(argv)
+    except CLIError as error:
+        print(json.dumps({'ok': False, 'error': str(error), 'hint': error.hint}, ensure_ascii=False))
+        return 1
+    print(json.dumps({'ok': True, **result}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -54,6 +54,29 @@ struct SettingsView: View {
                     }
                 }
 
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Updates")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+
+                    HStack(spacing: 12) {
+                        Text(AppUpdater.shared.statusText)
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button(AppUpdater.shared.actionTitle) { AppUpdater.shared.checkOrInstall() }
+                            .disabled(AppUpdater.shared.isBusy)
+                    }
+                    .padding(18)
+                    .background(settingsCardBackground, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .stroke(settingsBorder, lineWidth: 1)
+                    }
+                }
+
                 FirebaseSyncSettingsSection(store: store)
                 if !firebaseSyncEnabled {
                     SupabaseSyncSettingsSection()
@@ -140,17 +163,17 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("T3 Code")
+                    Text("Agent queue")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Color.primary.opacity(0.48))
                         .textCase(.uppercase)
 
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Each board links to a T3 Code project. Set or change it with the t3 button in the board header.")
+                        Text("Click the tray button on a task to add it to the queue. Your agent takes tasks from it with taskboard-cli, and gets the project and images with each one.")
                             .font(.system(size: 12, weight: .medium, design: .rounded))
                             .foregroundStyle(Color.primary.opacity(0.56))
 
-                        Text("Click the t3 button on a task to pick one of your T3 favourite models. The task moves to Running, and Taskboard checks the thread in the background and moves the task to Done once T3 settles it.")
+                        Text("A claimed task moves to Running, then to Done when the agent finishes. Link a board to its T3 Code project with the t3 button in the board header so the agent knows where to work.")
                             .font(.system(size: 12, weight: .medium, design: .rounded))
                             .foregroundStyle(Color.primary.opacity(0.46))
                     }

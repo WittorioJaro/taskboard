@@ -15,7 +15,6 @@ struct MainWindowView: View {
     @State private var showingCreateBoardSheet = false
     @State private var quickTaskTitle = ""
     @State private var quickTaskAttachments: [TaskAttachment] = []
-    @State private var draggedBoardID: TaskBoard.ID?
     @State private var isWindowHovered = false
     @AppStorage("didApplyCompactMainWindowSizeV1") private var didApplyCompactWindowSize = false
     @AppStorage(WindowPreferences.openMainWindowInCurrentSpaceDefaultsKey)
@@ -30,11 +29,12 @@ struct MainWindowView: View {
                 CompactWindowHeader(
                     boards: store.boards.compactMap { store.displayBoard(for: $0.id) },
                     selectedBoardID: store.selectedBoardID,
-                    draggedBoardID: $draggedBoardID,
                     onSelectBoard: store.selectBoard,
                     onCreateBoard: { showingCreateBoardSheet = true },
                     onOpenSettings: { openSettings() },
-                    onMoveBoard: store.moveBoard,
+                    onMoveBoard: { boardID, targetIndex, animated in
+                        store.moveBoard(id: boardID, toIndex: targetIndex, animated: animated)
+                    },
                     showWindowControls: isWindowHovered,
                     onCloseWindow: { mainWindow()?.performClose(nil) },
                     onMinimizeWindow: { mainWindow()?.miniaturize(nil) },
@@ -267,23 +267,54 @@ private final class WindowDragHandleView: NSView {
     }
 }
 
+private struct BoardTabDragSession {
+    let token = UUID()
+    let boardID: TaskBoard.ID
+    let originIndex: Int
+    var targetIndex: Int
+    var startLocation: CGPoint
+    var latestLocation: CGPoint
+    var isReordering = false
+    var translationX: CGFloat = 0
+    var holdTask: Task<Void, Never>?
+
+    var totalTranslation: CGSize {
+        CGSize(
+            width: latestLocation.x - startLocation.x,
+            height: latestLocation.y - startLocation.y
+        )
+    }
+}
+
 private struct CompactWindowHeader: View {
+    nonisolated private static let tabStripCoordinateSpace = "compactBoardTabStrip"
+
     let boards: [TaskBoard]
     let selectedBoardID: TaskBoard.ID?
-    @Binding var draggedBoardID: TaskBoard.ID?
     let onSelectBoard: (TaskBoard.ID) -> Void
     let onCreateBoard: () -> Void
     let onOpenSettings: () -> Void
-    let onMoveBoard: (TaskBoard.ID, TaskBoard.ID) -> Void
+    let onMoveBoard: (TaskBoard.ID, Int, Bool) -> Void
     let showWindowControls: Bool
     let onCloseWindow: () -> Void
     let onMinimizeWindow: () -> Void
     let onZoomWindow: () -> Void
 
     @State private var isTitleBarHovered = false
+    @State private var tabFrames: [TaskBoard.ID: CGRect] = [:]
+    @State private var dragSession: BoardTabDragSession?
+    @State private var settlingBoardID: TaskBoard.ID?
+    @State private var settlingOffsetX: CGFloat = 0
+    @State private var didPushDragCursor = false
+    @State private var ignoredControlPress = false
+    @GestureState private var activeGestureBoardID: TaskBoard.ID?
 
     private var windowControlsAreVisible: Bool {
         showWindowControls || isTitleBarHovered
+    }
+
+    private var boardIDs: [TaskBoard.ID] {
+        boards.map(\.id)
     }
 
     var body: some View {
@@ -323,6 +354,8 @@ private struct CompactWindowHeader: View {
 
                     Spacer()
 
+                    UpdateButton()
+
                     Button(action: onOpenSettings) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 10, weight: .semibold))
@@ -344,27 +377,40 @@ private struct CompactWindowHeader: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(boards) { board in
+                HStack(spacing: BoardTabReorderLayout.tabSpacing) {
+                    ForEach(Array(boards.enumerated()), id: \.element.id) { index, board in
+                        let isReorderingThisTab = dragSession?.boardID == board.id && dragSession?.isReordering == true
+                        let isSettlingThisTab = settlingBoardID == board.id && abs(settlingOffsetX) > 0.5
+                        let offsetX = tabOffsetX(for: board.id, index: index)
+
                         BoardTab(
                             board: board,
                             isSelected: selectedBoardID == board.id,
+                            isReordering: isReorderingThisTab,
                             onSelect: { onSelectBoard(board.id) }
                         )
-                        .onDrag {
-                            draggedBoardID = board.id
-                            return NSItemProvider(object: board.id.uuidString as NSString)
-                        } preview: {
-                            DragPreview()
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .named(Self.tabStripCoordinateSpace))
+                        } action: { frame in
+                            tabFrames[board.id] = frame
                         }
-                        .onDrop(
-                            of: [UTType.text],
-                            delegate: CompactBoardDropDelegate(
-                                targetBoardID: board.id,
-                                draggedBoardID: $draggedBoardID,
-                                onMoveBoard: onMoveBoard
-                            )
-                        )
+                        .offset(x: offsetX)
+                        .scaleEffect(isReorderingThisTab ? 1.04 : 1.0)
+                        .zIndex(isReorderingThisTab ? 10 : (isSettlingThisTab ? 5 : 0))
+                        .gesture(tabGesture(for: board.id))
+                        .contextMenu {
+                            if boards.count > 1 {
+                                Button("Move Left") {
+                                    onMoveBoard(board.id, index - 1, true)
+                                }
+                                .disabled(index == 0)
+
+                                Button("Move Right") {
+                                    onMoveBoard(board.id, index + 1, true)
+                                }
+                                .disabled(index == boards.count - 1)
+                            }
+                        }
                     }
 
                     Button(action: onCreateBoard) {
@@ -378,14 +424,261 @@ private struct CompactWindowHeader: View {
                     .help("New board")
                 }
                 .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .coordinateSpace(name: Self.tabStripCoordinateSpace)
             }
-            .padding(.vertical, 9)
 
             Rectangle()
                 .fill(Color.primary.opacity(0.06))
                 .frame(height: 1)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+        .onChange(of: activeGestureBoardID) { oldValue, newValue in
+            if oldValue != nil, newValue == nil, dragSession != nil {
+                cancelDragSession()
+            }
+        }
+        .onChange(of: boardIDs) { _, newIDs in
+            let validIDs = Set(newIDs)
+            tabFrames = tabFrames.filter { validIDs.contains($0.key) }
+            if dragSession != nil {
+                cancelDragSession()
+            }
+        }
+        .onDisappear {
+            cancelDragSession()
+        }
+    }
+
+    private func tabGesture(for boardID: TaskBoard.ID) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.tabStripCoordinateSpace))
+            .updating($activeGestureBoardID) { _, state, _ in
+                state = boardID
+            }
+            .onChanged { value in
+                handleDragChanged(value, for: boardID)
+            }
+            .onEnded { value in
+                handleDragEnded(value, for: boardID)
+            }
+    }
+
+    private func currentReorderLayout(for session: BoardTabDragSession) -> BoardTabReorderLayout? {
+        let frames = boards.compactMap { tabFrames[$0.id] }
+        guard frames.count == boards.count else { return nil }
+        return BoardTabReorderLayout(frames: frames, draggedIndex: session.originIndex)
+    }
+
+    private func tabOffsetX(for boardID: TaskBoard.ID, index: Int) -> CGFloat {
+        if let session = dragSession, session.isReordering {
+            if let layout = currentReorderLayout(for: session) {
+                return layout.offsetX(for: index, targetIndex: session.targetIndex, translationX: session.translationX)
+            }
+            return session.boardID == boardID ? session.translationX : 0
+        }
+        if settlingBoardID == boardID {
+            return settlingOffsetX
+        }
+        return 0
+    }
+
+    private func handleDragChanged(_ value: DragGesture.Value, for boardID: TaskBoard.ID) {
+        if dragSession == nil {
+            if ignoredControlPress {
+                return
+            }
+            if NSEvent.modifierFlags.contains(.control) {
+                ignoredControlPress = true
+                return
+            }
+            guard let originIndex = boards.firstIndex(where: { $0.id == boardID }) else {
+                return
+            }
+
+            settlingBoardID = nil
+            settlingOffsetX = 0
+
+            var session = BoardTabDragSession(
+                boardID: boardID,
+                originIndex: originIndex,
+                targetIndex: originIndex,
+                startLocation: value.startLocation,
+                latestLocation: value.location
+            )
+
+            if boards.count > 1 {
+                let token = session.token
+                session.holdTask = Task { @MainActor in
+                    do {
+                        try await Task.sleep(for: BoardTabReorderLayout.holdDuration)
+                    } catch {
+                        return
+                    }
+                    guard let current = dragSession,
+                          current.token == token,
+                          !current.isReordering,
+                          boards.count > 1,
+                          BoardTabReorderLayout.shouldActivateByHold(translation: current.totalTranslation) else {
+                        return
+                    }
+                    activateReordering(initialTranslationX: current.totalTranslation.width)
+                }
+            }
+
+            dragSession = session
+            return
+        }
+
+        guard var session = dragSession, session.boardID == boardID else { return }
+        session.latestLocation = value.location
+        let translation = session.totalTranslation
+
+        if !session.isReordering {
+            dragSession = session
+            if boards.count > 1, BoardTabReorderLayout.shouldActivateByDrag(translation: translation) {
+                activateReordering(initialTranslationX: translation.width)
+            }
+            return
+        }
+
+        if let layout = currentReorderLayout(for: session) {
+            let clamped = layout.clampedTranslation(for: translation.width)
+            session.translationX = clamped
+            let nextTarget = layout.targetIndex(forTranslationX: clamped, currentTargetIndex: session.targetIndex)
+            if nextTarget != session.targetIndex {
+                dragSession = session
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                    dragSession?.targetIndex = nextTarget
+                }
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                return
+            }
+        } else {
+            session.translationX = translation.width
+        }
+
+        dragSession = session
+    }
+
+    private func activateReordering(initialTranslationX: CGFloat) {
+        guard var session = dragSession, !session.isReordering else { return }
+        session.holdTask?.cancel()
+        session.holdTask = nil
+
+        let clamped: CGFloat
+        let nextTarget: Int
+        if let layout = currentReorderLayout(for: session) {
+            clamped = layout.clampedTranslation(for: initialTranslationX)
+            nextTarget = layout.targetIndex(forTranslationX: clamped, currentTargetIndex: session.targetIndex)
+        } else {
+            clamped = initialTranslationX
+            nextTarget = session.targetIndex
+        }
+
+        session.isReordering = true
+        session.translationX = clamped
+        session.targetIndex = nextTarget
+
+        setReorderingCursor(true)
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+
+        withAnimation(.spring(response: 0.2, dampingFraction: 0.84)) {
+            dragSession = session
+        }
+    }
+
+    private func handleDragEnded(_ value: DragGesture.Value, for boardID: TaskBoard.ID) {
+        if ignoredControlPress {
+            ignoredControlPress = false
+            return
+        }
+
+        guard var session = dragSession, session.boardID == boardID else {
+            // Trackpad tap-to-click can occasionally deliver onEnded without a preceding onChanged.
+            if !NSEvent.modifierFlags.contains(.control),
+               BoardTabReorderLayout.shouldSelectOnRelease(
+                endLocation: value.location,
+                tabFrame: tabFrames[boardID],
+                didReorder: false,
+                didMoveSlot: false,
+                totalTranslation: value.translation
+               ) {
+                onSelectBoard(boardID)
+            }
+            return
+        }
+
+        session.holdTask?.cancel()
+        session.holdTask = nil
+        session.latestLocation = value.location
+        setReorderingCursor(false)
+
+        let didMoveSlot = session.isReordering && session.targetIndex != session.originIndex
+        if didMoveSlot {
+            let residual = currentReorderLayout(for: session)?
+                .settlingResidualX(forTranslationX: session.translationX, targetIndex: session.targetIndex) ?? 0
+            let movedBoardID = session.boardID
+            let destinationIndex = session.targetIndex
+
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                dragSession = nil
+                settlingBoardID = movedBoardID
+                settlingOffsetX = residual
+            }
+            onMoveBoard(movedBoardID, destinationIndex, false)
+
+            Task { @MainActor in
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                    settlingOffsetX = 0
+                }
+            }
+            return
+        }
+
+        let shouldSelect = BoardTabReorderLayout.shouldSelectOnRelease(
+            endLocation: value.location,
+            tabFrame: tabFrames[boardID],
+            didReorder: session.isReordering,
+            didMoveSlot: false,
+            totalTranslation: session.totalTranslation
+        )
+
+        if session.isReordering {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                dragSession = nil
+            }
+        } else {
+            dragSession = nil
+        }
+
+        if shouldSelect {
+            onSelectBoard(boardID)
+        }
+    }
+
+    private func cancelDragSession() {
+        ignoredControlPress = false
+        dragSession?.holdTask?.cancel()
+        setReorderingCursor(false)
+        if dragSession?.isReordering == true {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+                dragSession = nil
+            }
+        } else {
+            dragSession = nil
+        }
+    }
+
+    private func setReorderingCursor(_ active: Bool) {
+        if active, !didPushDragCursor {
+            NSCursor.closedHand.push()
+            didPushDragCursor = true
+        } else if !active, didPushDragCursor {
+            NSCursor.pop()
+            didPushDragCursor = false
+        }
     }
 }
 
@@ -414,59 +707,62 @@ private struct WindowControlButton: View {
 private struct BoardTab: View {
     let board: TaskBoard
     let isSelected: Bool
+    let isReordering: Bool
     let onSelect: () -> Void
 
+    @State private var isHovered = false
+
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(board.theme.accentColor)
-                    .frame(width: 6, height: 6)
-                    .shadow(color: board.theme.accentColor.opacity(isSelected ? 0.8 : 0), radius: 4)
+        HStack(spacing: 7) {
+            Circle()
+                .fill(board.theme.accentColor)
+                .frame(width: 6, height: 6)
+                .shadow(color: board.theme.accentColor.opacity(isSelected || isReordering ? 0.8 : 0), radius: 4)
 
-                Text(board.title)
-                    .lineLimit(1)
+            Text(board.title)
+                .lineLimit(1)
 
-                if board.openTasks.count > 0 {
-                    Text("\(board.openTasks.count)")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(isSelected ? board.theme.accentColor : Color.primary.opacity(0.3))
-                }
-            }
-            .font(.system(size: 11, weight: isSelected ? .semibold : .medium, design: .rounded))
-            .foregroundStyle(isSelected ? Color.primary.opacity(0.94) : Color.primary.opacity(0.46))
-            .padding(.horizontal, 11)
-            .frame(height: 28)
-            .background(
-                isSelected ? Color.primary.opacity(0.075) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isSelected ? Color.primary.opacity(0.08) : Color.clear, lineWidth: 1)
+            if board.openTasks.count > 0 {
+                Text("\(board.openTasks.count)")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isSelected || isReordering ? board.theme.accentColor : Color.primary.opacity(0.3))
             }
         }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct CompactBoardDropDelegate: DropDelegate {
-    let targetBoardID: TaskBoard.ID
-    @Binding var draggedBoardID: TaskBoard.ID?
-    let onMoveBoard: (TaskBoard.ID, TaskBoard.ID) -> Void
-
-    func dropEntered(info: DropInfo) {
-        guard let draggedBoardID, draggedBoardID != targetBoardID else { return }
-        onMoveBoard(draggedBoardID, targetBoardID)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        draggedBoardID = nil
-        return true
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
+        .font(.system(size: 11, weight: isSelected || isReordering ? .semibold : .medium, design: .rounded))
+        .foregroundStyle(isSelected || isReordering ? Color.primary.opacity(0.94) : Color.primary.opacity(0.46))
+        .padding(.horizontal, 11)
+        .frame(height: 28)
+        .background {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(
+                    isReordering
+                        ? Color(nsColor: .windowBackgroundColor)
+                        : (isSelected ? Color.primary.opacity(0.075) : (isHovered ? Color.primary.opacity(0.035) : Color.clear))
+                )
+                .overlay {
+                    if isReordering {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.primary.opacity(0.11))
+                    }
+                }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(
+                    isReordering
+                        ? board.theme.accentColor.opacity(0.55)
+                        : (isSelected ? Color.primary.opacity(0.08) : Color.clear),
+                    lineWidth: 1
+                )
+        }
+        .shadow(color: isReordering ? Color.black.opacity(0.26) : .clear, radius: isReordering ? 8 : 0, y: isReordering ? 3 : 0)
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(named: "Select \(board.title)", onSelect)
     }
 }
 
@@ -531,7 +827,7 @@ private struct QuickEntryBar: View {
             .frame(maxWidth: .infinity)
             .frame(minHeight: 30, alignment: .topLeading)
         .onKeyPress("v", phases: [.down]) { keyPress in
-            guard keyPress.modifiers == .command, TaskAttachmentStore.hasImageOnPasteboard else {
+            guard keyPress.modifiers == .command, TaskPasteboard.hasImage() else {
                 return .ignored
             }
             pasteAttachment()
@@ -540,9 +836,7 @@ private struct QuickEntryBar: View {
     }
 
     private func pasteAttachment() {
-        if let attachment = TaskAttachmentStore.pasteImage() {
-            attachments.append(attachment)
-        }
+        TaskPasteboard.paste(title: &taskTitle, attachments: &attachments)
     }
 
     private var submitButton: some View {
@@ -570,7 +864,6 @@ private struct BoardColumnView: View {
     @State private var draggedTaskID: TaskItem.ID?
     @State private var targetedStatus: TaskStatus?
     @State private var showingDeleteConfirmation = false
-    @State private var runMonitor = T3RunMonitor.shared
     @FocusState private var isInlineTaskFocused: Bool
 
     private var board: TaskBoard? {
@@ -599,6 +892,21 @@ private struct BoardColumnView: View {
                     }
 
                     Menu {
+                        if let boardIndex = store.boards.firstIndex(where: { $0.id == board.id }),
+                           store.boards.count > 1 {
+                            Button("Move board left") {
+                                store.moveBoard(id: board.id, toIndex: boardIndex - 1)
+                            }
+                            .disabled(boardIndex == 0)
+
+                            Button("Move board right") {
+                                store.moveBoard(id: board.id, toIndex: boardIndex + 1)
+                            }
+                            .disabled(boardIndex == store.boards.count - 1)
+
+                            Divider()
+                        }
+
                         Button(board.isPinned ? "Unpin board" : "Pin board") {
                             store.toggleBoardPin(id: board.id)
                         }
@@ -651,7 +959,6 @@ private struct BoardColumnView: View {
                                 showsProject: board.isTodayBoard,
                                 isCopied: store.copiedTaskID == task.id,
                                 onCopy: { store.copyTask(task) },
-                                t3Run: runMonitor.latestRun(for: task.id),
                                 store: store,
                                 onDone: {
                                     store.markTaskDone(taskID: task.id, in: store.sourceBoard(for: task.id)?.id ?? board.id)
@@ -689,7 +996,6 @@ private struct BoardColumnView: View {
                                 showsProject: board.isTodayBoard,
                                 isCopied: store.copiedTaskID == task.id,
                                 onCopy: { store.copyTask(task) },
-                                t3Run: runMonitor.latestRun(for: task.id),
                                 store: store,
                                 onDone: {
                                     store.markTaskDone(taskID: task.id, in: store.sourceBoard(for: task.id)?.id ?? board.id)
@@ -727,7 +1033,6 @@ private struct BoardColumnView: View {
                                 showsProject: board.isTodayBoard,
                                 isCopied: store.copiedTaskID == task.id,
                                 onCopy: { store.copyTask(task) },
-                                t3Run: runMonitor.latestRun(for: task.id),
                                 store: store,
                                 onDone: {
                                     store.markTaskDone(taskID: task.id, in: store.sourceBoard(for: task.id)?.id ?? board.id)
@@ -1034,7 +1339,7 @@ private struct InlineTaskEntryRow: View {
                             .lineLimit(1...8)
                             .taskSubmitBehavior(onSubmit: onSubmit)
                             .onKeyPress("v", phases: [.down]) { keyPress in
-                                guard keyPress.modifiers == .command, TaskAttachmentStore.hasImageOnPasteboard else {
+                                guard keyPress.modifiers == .command, TaskPasteboard.hasImage() else {
                                     return .ignored
                                 }
                                 pasteAttachment()
@@ -1113,9 +1418,7 @@ private struct InlineTaskEntryRow: View {
     }
 
     private func pasteAttachment() {
-        if let attachment = TaskAttachmentStore.pasteImage() {
-            attachments.append(attachment)
-        }
+        TaskPasteboard.paste(title: &taskTitle, attachments: &attachments)
     }
 }
 
@@ -1125,7 +1428,6 @@ private struct MinimalTaskRow: View {
     var showsProject: Bool = false
     let isCopied: Bool
     let onCopy: () -> Void
-    let t3Run: T3RunRecord?
     @Bindable var store: TaskBoardStore
     let onDone: () -> Void
     let onRename: (String) -> Void
@@ -1214,7 +1516,7 @@ private struct MinimalTaskRow: View {
                 .help(task.plannedFor == TaskBoardStore.dayKey() ? "Remove from Today" : "Plan for Today")
             }
 
-            T3TaskButton(board: board, task: task, run: t3Run, store: store)
+            TaskQueueButton(board: board, task: task, store: store)
         }
         .padding(.vertical, 10)
         .contentShape(Rectangle())
@@ -1339,31 +1641,6 @@ private struct TaskDeadlineButton: View {
             }
         }
     }
-}
-
-private struct BoardReorderDropDelegate: DropDelegate {
-    let store: TaskBoardStore
-    let targetBoardID: TaskBoard.ID
-    @Binding var draggedBoardID: TaskBoard.ID?
-
-    func dropEntered(info: DropInfo) {
-        guard let draggedBoardID else {
-            return
-        }
-
-        store.moveBoard(draggedID: draggedBoardID, to: targetBoardID)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        draggedBoardID = nil
-        return true
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func dropExited(info: DropInfo) {}
 }
 
 private struct TaskReorderDropDelegate: DropDelegate {

@@ -1,5 +1,8 @@
 # Agent access and Today planning
 
+> Agent running on the same Mac as the app? Use the simpler
+> [`taskboard-cli`](./local-agent-access.md) instead. It needs no Firebase account or key.
+
 The agent signs in with its own Firebase Email/Password account. Your Mac and
 phone keep using your owner account. No new password is needed when upgrading
 an existing agent from read-only access to read/write access.
@@ -81,6 +84,61 @@ A useful instruction for the agent:
 The CLI does not schedule runs itself. A recurring run belongs in the agent's
 own scheduler; see the example below.
 
+## Task queue
+
+The tray button on a Mac task sets its `queuedAt` time. An agent then takes tasks
+in the order they were queued:
+
+```bash
+python3 taskboard-agent.py queue             # list waiting tasks
+python3 taskboard-agent.py claim             # take the next one, or print null
+python3 taskboard-agent.py claim TASK_UUID   # take a specific queued task
+python3 taskboard-agent.py finish TASK_UUID  # move it to Done
+python3 taskboard-agent.py release TASK_UUID # put it back at the end
+```
+
+`claim` moves the task to Running and prints it:
+
+```json
+{
+  "id": "TASK_UUID",
+  "title": "Match this layout",
+  "dueDate": null,
+  "project": {
+    "boardID": "BOARD_UUID",
+    "board": "Project name",
+    "folderPath": "/path/on/the/mac",
+    "t3ProjectID": "...",
+    "t3ProjectTitle": "..."
+  },
+  "attachments": [{ "fileName": "shot.png", "path": "/tmp/taskboard-queue/TASK_UUID/shot.png" }]
+}
+```
+
+Claims use the same conditional writes as other edits, so two agents never get
+the same task. If an agent stops partway, the task stays in Running; queue it
+again from the Mac or `release` it.
+
+An agent on the Mac running taskboard should use
+[`taskboard-cli`](./local-agent-access.md#task-queue) instead, which needs no
+credentials.
+
+Images are stored at `taskboardAttachments/OWNER_UID`, which needs the current
+`web/firebase/database.rules.json` to be published. `claim` downloads them. An
+image it cannot fetch has a null `path` and an `error`. Images stay in the
+database after a task is finished, because the apps still show them; delete old
+ones in the Firebase console if you near the free plan's storage limit.
+
+Update every Mac and the phone app before using the queue. An older Mac app drops
+`queuedAt` when it saves, which removes tasks from the queue.
+
+A useful instruction for the agent:
+
+> Run `claim`. If it prints null, stop. Otherwise work in the task's project
+> folder, treat `title` as the request, and read every attachment that has a path.
+> When the work is done, run `finish` with the task ID. If you cannot do it, run
+> `release` and tell me why. Then claim the next task.
+
 ## Today model
 
 Each task keeps its original board and UUID. Its optional fields are:
@@ -91,7 +149,7 @@ Each task keeps its original board and UUID. Its optional fields are:
 
 Today displays the tasks selected for the local calendar date, ordered by
 `todayOrder`, with their source project labels. It uses the original task for
-renaming, lane changes, completion, attachments, and T3 Code project dispatch.
+renaming, lane changes, completion, attachments, and the agent queue.
 The sun button on Mac and phone adds/removes a project task from Today. Drag
 open Todo tasks on the Mac Today board to change their priority order.
 
