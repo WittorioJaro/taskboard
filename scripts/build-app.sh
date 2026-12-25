@@ -18,12 +18,21 @@ RENDERED_ICON_SOURCE="$DIST_DIR/taskboard-icon.png"
 
 cd "$ROOT_DIR"
 
+# Command Line Tools ship macOS 27+ SDKs without the SwiftUI macro plugins
+# (`@State` is a macro there), so fall back to the newest macOS 26 SDK.
+CLT_SDKS="/Library/Developer/CommandLineTools/SDKs"
+if [[ -z "${SDKROOT:-}" && "$(xcode-select -p)" == /Library/Developer/CommandLineTools* ]]; then
+    FALLBACK_SDK="$(ls -d "$CLT_SDKS"/MacOSX26.*.sdk 2>/dev/null | sort -V | tail -1 || true)"
+    [[ -n "$FALLBACK_SDK" ]] && export SDKROOT="$FALLBACK_SDK"
+fi
+
 swift build -c release
+BIN_DIR="$(swift build -c release --show-bin-path)"
 
 mkdir -p "$MACOS_DIR"
 mkdir -p "$RESOURCES_DIR"
 
-cp "$BUILD_DIR/arm64-apple-macosx/release/$APP_NAME" "$MACOS_DIR/$APP_NAME"
+cp "$BIN_DIR/$APP_NAME" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
 if [[ -f "$ICON_SOURCE" ]]; then
@@ -78,6 +87,12 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+VERSION="$(<"$ROOT_DIR/VERSION")"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$CONTENTS_DIR/Info.plist"
+plutil -replace CFBundleVersion -string "$VERSION" "$CONTENTS_DIR/Info.plist"
+
+# Ships with the app so an agent on this Mac always has the matching version.
+cp "$ROOT_DIR/scripts/taskboard-cli" "$RESOURCES_DIR/taskboard-cli"
 
 if [[ -n "${TASKBOARD_SIGNING_IDENTITY:-}" ]]; then
     codesign \

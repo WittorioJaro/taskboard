@@ -1,5 +1,7 @@
 export type TaskStatus = "todo" | "running" | "done";
 
+export type TaskAttachment = { id: string; fileName: string; path: string };
+
 export type TaskItem = {
   id: string;
   title: string;
@@ -10,7 +12,9 @@ export type TaskItem = {
   plannedFor?: string | null;
   todayOrder?: number | null;
   dueDate?: string | null;
-  attachments: Array<{ id: string; fileName: string; path: string }>;
+  /** Set while the task waits in the agent queue. */
+  queuedAt?: number | null;
+  attachments: TaskAttachment[];
 };
 
 export type TaskBoard = {
@@ -43,6 +47,10 @@ export function normalizeSnapshot(snapshot: Snapshot): Snapshot {
     })),
   };
 }
+
+/** Waiting for the agent. Tasks moved out of Todo are no longer offered. */
+export const isQueued = (task: TaskItem) =>
+  task.queuedAt != null && !task.isCompleted && (task.statusOverride ?? "todo") === "todo";
 
 export type Theme = {
   id: string;

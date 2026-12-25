@@ -39,14 +39,16 @@ extension TaskBoardSnapshot {
                         merged.todayOrder = remote.todayOrder
                     }
                     merged.attachments = mergeValue(base.attachments, local.attachments, remote.attachments)
-                    // Completion state is one edit; mixing its fields could
-                    // produce a completed task with a running override.
+                    // Completion and queue state are one edit; mixing their fields
+                    // could complete a running task or requeue a claimed one.
                     if local.isCompleted == base.isCompleted,
                        local.statusOverride == base.statusOverride,
-                       local.completedAt == base.completedAt {
+                       local.completedAt == base.completedAt,
+                       local.queuedAt == base.queuedAt {
                         merged.isCompleted = remote.isCompleted
                         merged.statusOverride = remote.statusOverride
                         merged.completedAt = remote.completedAt
+                        merged.queuedAt = remote.queuedAt
                     }
                     return merged
                 }

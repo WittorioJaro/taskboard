@@ -20,6 +20,13 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var plannedFor: String?
     var todayOrder: Int?
     var dueDate: String?
+    /// When the task was handed to the agent queue. Claiming it clears this.
+    var queuedAt: Date?
+
+    /// Waiting for the agent. Tasks moved out of Todo are no longer offered.
+    var isQueued: Bool {
+        queuedAt != nil && !isCompleted && (statusOverride ?? .todo) == .todo
+    }
 
     init(
         id: UUID = UUID(),
@@ -31,7 +38,8 @@ struct TaskItem: Identifiable, Codable, Hashable {
         attachments: [TaskAttachment] = [],
         plannedFor: String? = nil,
         todayOrder: Int? = nil,
-        dueDate: String? = nil
+        dueDate: String? = nil,
+        queuedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -43,10 +51,11 @@ struct TaskItem: Identifiable, Codable, Hashable {
         self.plannedFor = plannedFor
         self.todayOrder = todayOrder
         self.dueDate = dueDate
+        self.queuedAt = queuedAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdAt, isCompleted, statusOverride, isManuallyRunning, completedAt, attachments, plannedFor, todayOrder, dueDate
+        case id, title, createdAt, isCompleted, statusOverride, isManuallyRunning, completedAt, attachments, plannedFor, todayOrder, dueDate, queuedAt
     }
 
     init(from decoder: any Decoder) throws {
@@ -64,6 +73,7 @@ struct TaskItem: Identifiable, Codable, Hashable {
         plannedFor = try container.decodeIfPresent(String.self, forKey: .plannedFor)
         todayOrder = try container.decodeIfPresent(Int.self, forKey: .todayOrder)
         dueDate = try container.decodeIfPresent(String.self, forKey: .dueDate)
+        queuedAt = try container.decodeIfPresent(Date.self, forKey: .queuedAt)
         attachments = try container.decodeIfPresent([TaskAttachment].self, forKey: .attachments) ?? []
     }
 
@@ -79,6 +89,7 @@ struct TaskItem: Identifiable, Codable, Hashable {
         try container.encodeIfPresent(plannedFor, forKey: .plannedFor)
         try container.encodeIfPresent(todayOrder, forKey: .todayOrder)
         try container.encodeIfPresent(dueDate, forKey: .dueDate)
+        try container.encodeIfPresent(queuedAt, forKey: .queuedAt)
     }
 }
 

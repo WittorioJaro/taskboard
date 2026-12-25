@@ -231,3 +231,24 @@ button { color: inherit; }
 .deadline-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
 .deadline-editor input { min-width: 0; max-width: 100%; border: 1px solid #4b505a; border-radius: 5px; padding: 4px; background: #20232a; color: #f4f4f5; font: inherit; font-size: 12px; color-scheme: dark; }
 .deadline-editor button { border: 0; background: transparent; color: var(--accent); padding: 4px 0; font-size: 11px; cursor: pointer; }
+
+.app-shell svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.queue-button { flex: none; display: grid; place-items: center; width: 36px; height: 36px; margin: 0 -6px; border: 0; border-radius: 11px; background: transparent; color: #7e828c; cursor: pointer; }
+.queue-button.queued { color: var(--accent); background: color-mix(in srgb, var(--accent) 17%, transparent); }
+.queue-button:focus-visible, .thumbnail:focus-visible, .image-picker:focus-within { outline: 2px solid var(--accent); }
+
+.image-picker { flex: none; display: grid; place-items: center; width: 32px; height: 36px; color: rgba(255,255,255,.5); cursor: pointer; }
+.image-picker input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.entry-images, .task-images { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.entry-images { max-width: 720px; margin-inline: auto; padding-inline: 4px; }
+.entry-image { position: relative; }
+.entry-image > button:last-child { position: absolute; top: -7px; right: -7px; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: #3a3f48; color: white; font-size: 14px; line-height: 1; cursor: pointer; }
+.entry-note { color: rgba(255,255,255,.5); font-size: 12px; font-weight: 700; }
+.entry-note.error { color: #ff8c82; }
+.thumbnail { display: grid; place-items: center; width: 52px; height: 52px; padding: 0; overflow: hidden; border: 1px solid rgba(255,255,255,.12); border-radius: 10px; background: rgba(255,255,255,.05); color: rgba(255,255,255,.35); cursor: zoom-in; }
+.thumbnail:disabled { cursor: default; }
+.thumbnail img { width: 100%; height: 100%; object-fit: cover; }
+
+.image-viewer { position: fixed; z-index: 40; inset: 0; display: grid; place-items: center; padding: calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px); background: rgba(0,0,0,.86); }
+.image-viewer img { max-width: 100%; max-height: calc(100dvh - 32px); object-fit: contain; border-radius: 8px; }
+.image-viewer button { position: absolute; top: calc(env(safe-area-inset-top) + 14px); right: 14px; width: 40px; height: 40px; border: 0; border-radius: 50%; background: rgba(40,44,52,.9); color: white; font-size: 24px; cursor: pointer; }

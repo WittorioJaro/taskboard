@@ -11,6 +11,15 @@
         }
       }
     },
+    "taskboardAttachments": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid == $uid || root.child('agentWriters').child($uid).child(auth.uid).val() === true)",
+        ".write": "auth != null && (auth.uid == $uid || root.child('agentWriters').child($uid).child(auth.uid).val() === true)",
+        "$attachment": {
+          ".validate": "newData.child('fileName').isString() && newData.child('data').isString()"
+        }
+      }
+    },
     "agentReaders": {
       ".read": false,
       ".write": false

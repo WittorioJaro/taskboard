@@ -99,6 +99,16 @@ try {
   kindleTick.boards[0].tasks[0].isCompleted = true;
   kindleTick.boards[0].tasks[0].completedAt = 123;
   assert.equal(mergeCloudChanges(localRename, kindleTick, base).boards[0].tasks[0].isCompleted, true);
+  // An agent's claim must survive an unrelated phone edit, or the task would run twice.
+  const waiting = structuredClone(base);
+  waiting.boards[0].tasks[0].queuedAt = 1;
+  const phoneEdit = structuredClone(waiting);
+  phoneEdit.boards[0].tasks[0].title = "Edited on phone";
+  const claimedTask = mergeCloudChanges(phoneEdit, running, waiting).boards[0].tasks[0];
+  assert.deepEqual([claimedTask.title, claimedTask.statusOverride, claimedTask.queuedAt], ["Edited on phone", "running", undefined]);
+  const { isQueued } = await vite.ssrLoadModule("/src/types.ts");
+  assert.equal(isQueued(waiting.boards[0].tasks[0]), true);
+  assert.equal(isQueued({ ...waiting.boards[0].tasks[0], statusOverride: "running" }), false, "a started task is off the queue");
   // Swift writes UUIDs uppercase; a phone-created lowercase ID is the same record.
   {
     const lower = structuredClone(base);

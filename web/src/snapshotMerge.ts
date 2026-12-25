@@ -43,15 +43,15 @@ function mergeItems<T extends { id: string }>(base: T[], local: T[], remote: T[]
 }
 
 function mergeTask(base: TaskItem, local: TaskItem, remote: TaskItem): TaskItem {
-  const completionUnchanged = equal([base.isCompleted, base.statusOverride ?? null, base.completedAt ?? null],
-    [local.isCompleted, local.statusOverride ?? null, local.completedAt ?? null]);
+  const completionUnchanged = equal([base.isCompleted, base.statusOverride ?? null, base.completedAt ?? null, base.queuedAt ?? null],
+    [local.isCompleted, local.statusOverride ?? null, local.completedAt ?? null, local.queuedAt ?? null]);
   const planUnchanged = equal([base.plannedFor ?? null, base.todayOrder ?? null], [local.plannedFor ?? null, local.todayOrder ?? null]);
   return {
     ...remote, ...local,
     title: field(base.title, local.title, remote.title),
     dueDate: field(base.dueDate ?? null, local.dueDate ?? null, remote.dueDate ?? null),
     attachments: field(base.attachments, local.attachments, remote.attachments),
-    ...(completionUnchanged ? { isCompleted: remote.isCompleted, statusOverride: remote.statusOverride, completedAt: remote.completedAt } : {}),
+    ...(completionUnchanged ? { isCompleted: remote.isCompleted, statusOverride: remote.statusOverride, completedAt: remote.completedAt, queuedAt: remote.queuedAt } : {}),
     ...(planUnchanged ? { plannedFor: remote.plannedFor, todayOrder: remote.todayOrder } : {}),
   };
 }

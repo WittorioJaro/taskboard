@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Read and edit taskboard using a separately granted Firebase agent account."""
+"""Read and edit taskboard, and work through its task queue, using a separately
+granted Firebase agent account.
+
+Writes are coordinated safely against concurrent edits via Firebase ETag
+conditional updates (if-match) with automatic re-read and retry on conflict.
+An agent on the same Mac as the app should use taskboard-cli instead.
+"""
 import argparse
+import base64
 import json
 import os
 import sys
 import ssl
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -45,8 +53,9 @@ class AgentClient:
                                    'email': config['email'], 'password': config['password'], 'returnSecureToken': True,
                                })
         owner = urllib.parse.quote(config['ownerUID'], safe='')
-        self.url = (config['databaseURL'].rstrip('/') + '/taskboardSnapshots/' + owner + '.json?auth=' +
-                    urllib.parse.quote(auth['idToken'], safe=''))
+        base, token = config['databaseURL'].rstrip('/'), urllib.parse.quote(auth['idToken'], safe='')
+        self.url = f'{base}/taskboardSnapshots/{owner}.json?auth={token}'
+        self.attachment_url = f'{base}/taskboardAttachments/{owner}/{{}}.json?auth={token}'
 
     def read(self):
         envelope, headers = request_json(self.url, headers={'X-Firebase-ETag': 'true'})
@@ -70,6 +79,10 @@ class AgentClient:
                 if str(error) != 'Firebase HTTP 412':
                     raise
         raise RuntimeError('The board changed repeatedly. Retry the command.')
+
+    def attachment_data(self, identifier):
+        stored, _ = request_json(self.attachment_url.format(urllib.parse.quote(identifier.upper(), safe='')))
+        return base64.b64decode(stored['data']) if stored else None
 
 
 def find_board(snapshot, identifier):
@@ -129,6 +142,60 @@ def deadlines(snapshot, day):
     return sorted(result, key=lambda task: task['dueDate'])
 
 
+def queued(snapshot):
+    """Tasks waiting for an agent, longest-waiting first, as (board, task) pairs."""
+    return sorted([(board, task) for board in snapshot['boards'] for task in board['tasks']
+                   if task.get('queuedAt') is not None and not task.get('isCompleted')
+                   and task.get('statusOverride') in (None, 'todo')],
+                  key=lambda pair: pair[1]['queuedAt'])
+
+
+def queue_entry(board, task):
+    return {'id': task['id'], 'title': task['title'], 'dueDate': task.get('dueDate'),
+            'project': {'boardID': board['id'], 'board': board['title'], 'folderPath': board.get('folderPath') or None,
+                        't3ProjectID': board.get('t3ProjectID'), 't3ProjectTitle': board.get('t3ProjectTitle')},
+            'attachments': task.get('attachments') or []}
+
+
+def claim(client, directory, identifier=None):
+    """Take one task off the queue. Concurrent agents never get the same task."""
+    if not queued(client.read()[0]['payload']):
+        if identifier:
+            raise ValueError('That task is not in the queue')
+        return None
+    claimed = []
+
+    def take(snapshot):
+        claimed.clear()  # Another writer may have changed the queue before a retry.
+        waiting = [pair for pair in queued(snapshot) if identifier is None or pair[1]['id'].lower() == identifier.lower()]
+        if not waiting:
+            raise ValueError('That task is not in the queue' if identifier else 'Another agent took the last task')
+        board, task = waiting[0]
+        task.pop('queuedAt')
+        task['statusOverride'] = 'running'
+        claimed.append(queue_entry(board, task))
+
+    client.mutate(take)
+    entry = claimed[0]
+    entry['attachments'] = [fetch_attachment(client, item, Path(directory) / entry['id']) for item in entry['attachments']]
+    return entry
+
+
+def fetch_attachment(client, attachment, directory):
+    """A readable local path, or null with an error: the task is already claimed by now."""
+    name = Path(attachment['fileName']).name or attachment['id']
+    try:
+        data = client.attachment_data(attachment['id'])
+        if data is None:
+            return {'fileName': name, 'path': None, 'error': 'The image has not synced yet'}
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
+        path.write_bytes(data)
+        return {'fileName': name, 'path': str(path.resolve())}
+    except (RuntimeError, ValueError, KeyError, OSError) as error:
+        return {'fileName': name, 'path': None, 'error': str(error)}
+
+
 def new_board(title, identifier=None):
     return {'id': identifier or str(uuid.uuid4()).upper(), 'title': title, 'themeID': 'sunrise' if title == 'Today' else 'cobalt',
             'folderPath': '', 'createdAt': time.time() - APPLE_EPOCH, 'isExpanded': True, 'isPinned': False, 'tasks': []}
@@ -185,6 +252,18 @@ def apply_command(snapshot, args, day, identifier):
         task['isCompleted'] = True
         task['completedAt'] = time.time() - APPLE_EPOCH
         task.pop('statusOverride', None)
+        task.pop('queuedAt', None)
+    elif args.command == 'finish':
+        _, task = find_task(snapshot, args.task)
+        if not task.get('isCompleted'):
+            task['statusOverride'] = 'done'
+        task.pop('queuedAt', None)
+    elif args.command == 'release':
+        _, task = find_task(snapshot, args.task)
+        if task.get('isCompleted'):
+            raise ValueError('Completed tasks cannot be queued')
+        task.pop('statusOverride', None)
+        task['queuedAt'] = time.time() - APPLE_EPOCH
 
 
 def main():
@@ -206,15 +285,25 @@ def main():
     plan = commands.add_parser('plan'); plan.add_argument('tasks', nargs='*', help='Task IDs in priority order; empty clears the dated plan')
     for command in ('unplan', 'complete'):
         child = commands.add_parser(command); child.add_argument('task')
+    commands.add_parser('queue', help='Tasks waiting for an agent, longest-waiting first')
+    take = commands.add_parser('claim', help='Take the next queued task and move it to Running; prints null if none')
+    take.add_argument('task', nargs='?', help='Claim this queued task instead of the next one')
+    take.add_argument('--attachments-dir', type=Path, default=Path(tempfile.gettempdir()) / 'taskboard-queue',
+                      help='Where to save downloaded images')
+    child = commands.add_parser('finish', help='Move a claimed task to Done'); child.add_argument('task')
+    child = commands.add_parser('release', help='Put a claimed task back at the end of the queue'); child.add_argument('task')
     args = parser.parse_args()
     if args.config is None:
         parser.error('Provide --config or TASKBOARD_AGENT_CONFIG')
     try:
         day = args.date or datetime.now(ZoneInfo(args.timezone)).strftime('%Y-%m-%d')
         parse_day(day)
-        config = json.loads(Path(args.config).read_text())
-        client = AgentClient(config)
-        if args.command in ('read', 'today', 'deadlines'):
+        client = AgentClient(json.loads(Path(args.config).read_text()))
+        if args.command == 'queue':
+            print(json.dumps([queue_entry(*pair) for pair in queued(client.read()[0]['payload'])], indent=2))
+        elif args.command == 'claim':
+            print(json.dumps(claim(client, args.attachments_dir, args.task), indent=2))
+        elif args.command in ('read', 'today', 'deadlines'):
             snapshot = client.read()[0]['payload']
             result = snapshot if args.command == 'read' else deadlines(snapshot, day) if args.command == 'deadlines' else today(snapshot, day)
             print(json.dumps(result, indent=2))
