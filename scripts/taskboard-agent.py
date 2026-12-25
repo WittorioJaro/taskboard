@@ -171,8 +171,7 @@ def claim(client, directory, identifier=None):
         if not waiting:
             raise ValueError('That task is not in the queue' if identifier else 'Another agent took the last task')
         board, task = waiting[0]
-        task.pop('queuedAt')
-        task['statusOverride'] = 'running'
+        task['statusOverride'] = 'running'  # queuedAt stays: the Queue tab shows who has the task.
         claimed.append(queue_entry(board, task))
 
     client.mutate(take)
@@ -257,7 +256,6 @@ def apply_command(snapshot, args, day, identifier):
         _, task = find_task(snapshot, args.task)
         if not task.get('isCompleted'):
             task['statusOverride'] = 'done'
-        task.pop('queuedAt', None)
     elif args.command == 'release':
         _, task = find_task(snapshot, args.task)
         if task.get('isCompleted'):

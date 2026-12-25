@@ -36,6 +36,38 @@ final class TaskQueueTests: XCTestCase {
         XCTAssertNil(try savedTask().queuedAt)
     }
 
+    func testAgentTasksFollowATaskFromWaitingToFinished() throws {
+        let older = TaskItem(title: "Older", queuedAt: Date(timeIntervalSinceReferenceDate: 1))
+        let newer = TaskItem(title: "Newer", queuedAt: Date(timeIntervalSinceReferenceDate: 2))
+        let working = TaskItem(title: "Working", statusOverride: .running, queuedAt: .now)
+        let finished = TaskItem(title: "Finished", statusOverride: .done, queuedAt: .now)
+        let mine = TaskItem(title: "Mine", statusOverride: .running)
+        let board = TaskBoard(title: "Project", tasks: [newer, older, working, finished, mine])
+        let store = try makeStore(board)
+
+        XCTAssertEqual(store.agentTasks(.waiting).map(\.task.title), ["Older", "Newer"])
+        XCTAssertEqual(store.agentTasks(.working).map(\.task.title), ["Working"])
+        XCTAssertEqual(store.agentTasks(.finished).map(\.task.title), ["Finished"])
+
+        store.moveTask(taskID: working.id, in: board.id, to: .todo)
+        XCTAssertEqual(store.agentTasks(.waiting).count, 2, "moving a task by hand must not queue it again")
+        store.queueTask(taskID: finished.id, in: board.id)
+        XCTAssertEqual(store.agentTasks(.waiting).last?.task.title, "Finished")
+    }
+
+    func testSavedSignInsAreReadableOnlyByTheUser() throws {
+        let file = PrivateFile(url: directory.appendingPathComponent("new/session.json"))
+        XCTAssertNil(file.load())
+        try file.save(["token": "one"])
+        try file.save(["token": "two"])
+        XCTAssertEqual(file.load([String: String].self), ["token": "two"])
+        let mode = try FileManager.default.attributesOfItem(atPath: file.url.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file.url.deletingLastPathComponent().path), ["session.json"])
+        file.clear()
+        XCTAssertNil(file.load())
+    }
+
     func testClaimSurvivesAnUnrelatedLocalEdit() {
         let task = TaskItem(title: "Original", queuedAt: .now)
         let base = TaskBoardSnapshot(boards: [TaskBoard(title: "Project", tasks: [task])])

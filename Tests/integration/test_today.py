@@ -193,7 +193,7 @@ class TodayTests(unittest.TestCase):
         self.assertEqual((entry['project']['board'], entry['project']['folderPath'], entry['project']['t3ProjectID']),
                          ('Project', '/repo', 't3-original'))
         self.assertEqual(self.task('other')['statusOverride'], 'running')
-        self.assertNotIn('queuedAt', self.task('other'))
+        self.assertEqual(self.task('other')['queuedAt'], 10)
         self.assertEqual(agent.claim(client, self.temp.name)['id'], 'task')
         self.assertIsNone(agent.claim(client, self.temp.name))
         with self.assertRaises(ValueError):
@@ -226,7 +226,6 @@ class TodayTests(unittest.TestCase):
         client = self.queue_client()
 
         def other_agent_claims():
-            self.task('other').pop('queuedAt')
             self.task('other')['statusOverride'] = 'running'
         self.conflicts.append(other_agent_claims)
         self.assertEqual(agent.claim(client, self.temp.name)['id'], 'task')

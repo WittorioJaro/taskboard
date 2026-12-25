@@ -68,6 +68,11 @@ struct TaskQueueButton: View {
     private var helpText: String {
         if store.queueUploads.contains(task.id) { return "Uploading images…" }
         if let error { return error }
-        return task.isQueued ? "Queued for your agent · Click to remove" : "Add to agent queue"
+        switch task.agentState {
+        case .waiting: return "Queued for your agent · Click to remove"
+        case .working: return "Your agent is working on this · Click to put it back in the queue"
+        case .finished: return "Finished by your agent · Click to queue it again"
+        case nil: return "Add to agent queue"
+        }
     }
 }

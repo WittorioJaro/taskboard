@@ -59,8 +59,8 @@ on startup. Do not delete the pending file while recovering offline changes.
 
 Settings → Firebase Sync shows the current sync status and the last error. If the
 saved session has expired or been revoked, sign in again there; reconnecting takes
-effect immediately. macOS may also require approval to access the saved session
-in Keychain. That approval does not require sending your Mac password to anyone.
+effect immediately. Versions before 1.2 kept the session in Keychain, so sign in once
+after updating from one of them.
 
 Before choosing one divergent snapshot as the source of truth, back up both the
 local JSON and the Firebase envelope. Replacing the cloud snapshot with the latest

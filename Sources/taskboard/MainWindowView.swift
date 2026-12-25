@@ -13,6 +13,7 @@ struct MainWindowView: View {
 
     @State private var dayKey = TaskBoardStore.dayKey()
     @State private var showingCreateBoardSheet = false
+    @State private var showsQueue = false
     @State private var quickTaskTitle = ""
     @State private var quickTaskAttachments: [TaskAttachment] = []
     @State private var isWindowHovered = false
@@ -29,7 +30,11 @@ struct MainWindowView: View {
                 CompactWindowHeader(
                     boards: store.boards.compactMap { store.displayBoard(for: $0.id) },
                     selectedBoardID: store.selectedBoardID,
-                    onSelectBoard: store.selectBoard,
+                    showsQueue: showsQueue,
+                    queueCount: store.agentTasks(.waiting).count + store.agentTasks(.working).count,
+                    needsSignIn: store.needsSignIn,
+                    onSelectQueue: { showsQueue = true },
+                    onSelectBoard: openBoard,
                     onCreateBoard: { showingCreateBoardSheet = true },
                     onOpenSettings: { openSettings() },
                     onMoveBoard: { boardID, targetIndex, animated in
@@ -41,18 +46,27 @@ struct MainWindowView: View {
                     onZoomWindow: { mainWindow()?.zoom(nil) }
                 )
 
-                QuickEntryBar(
-                    taskTitle: $quickTaskTitle,
-                    attachments: $quickTaskAttachments,
-                    boardTitle: store.selectedBoard?.title ?? "board",
-                    isQuickEntryFocused: $isQuickEntryFocused,
-                    onSubmit: submitQuickTask
-                )
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 12)
+                if !showsQueue {
+                    QuickEntryBar(
+                        taskTitle: $quickTaskTitle,
+                        attachments: $quickTaskAttachments,
+                        boardTitle: store.selectedBoard?.title ?? "board",
+                        isQuickEntryFocused: $isQuickEntryFocused,
+                        onSubmit: submitQuickTask
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 12)
+                }
 
-                if let selectedBoardID = store.selectedBoardID,
+                if showsQueue {
+                    ScrollView {
+                        QueueView(store: store, onOpenBoard: openBoard)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
+                    }
+                    .scrollIndicators(.hidden)
+                } else if let selectedBoardID = store.selectedBoardID,
                    store.board(for: selectedBoardID) != nil {
                     ScrollView {
                         VStack(spacing: 0) {
@@ -105,6 +119,7 @@ struct MainWindowView: View {
                 requestQuickEntryFocus()
             }
         }
+        .onChange(of: store.selectedBoardID) { _, _ in showsQueue = false }
         .onChange(of: store.boards.count) { _, _ in
             ensureSelectedBoard()
         }
@@ -166,6 +181,11 @@ struct MainWindowView: View {
         MainWindowSpaceBehavior.mainWindow()
             ?? NSApp.keyWindow
             ?? NSApp.windows.first
+    }
+
+    private func openBoard(_ id: TaskBoard.ID) {
+        showsQueue = false
+        store.selectBoard(id: id)
     }
 
     private func ensureSelectedBoard() {
@@ -291,6 +311,10 @@ private struct CompactWindowHeader: View {
 
     let boards: [TaskBoard]
     let selectedBoardID: TaskBoard.ID?
+    let showsQueue: Bool
+    let queueCount: Int
+    let needsSignIn: Bool
+    let onSelectQueue: () -> Void
     let onSelectBoard: (TaskBoard.ID) -> Void
     let onCreateBoard: () -> Void
     let onOpenSettings: () -> Void
@@ -354,6 +378,20 @@ private struct CompactWindowHeader: View {
 
                     Spacer()
 
+                    if needsSignIn {
+                        Button(action: onOpenSettings) {
+                            Text("Sign in to sync")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.black)
+                                .padding(.horizontal, 9)
+                                .frame(height: 20)
+                                .background(Color.orange, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("This Mac is not syncing. Enter your password under Firebase Sync in Settings.")
+                        .padding(.trailing, 6)
+                    }
+
                     UpdateButton()
 
                     Button(action: onOpenSettings) {
@@ -376,56 +414,62 @@ private struct CompactWindowHeader: View {
                 }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: BoardTabReorderLayout.tabSpacing) {
-                    ForEach(Array(boards.enumerated()), id: \.element.id) { index, board in
-                        let isReorderingThisTab = dragSession?.boardID == board.id && dragSession?.isReordering == true
-                        let isSettlingThisTab = settlingBoardID == board.id && abs(settlingOffsetX) > 0.5
-                        let offsetX = tabOffsetX(for: board.id, index: index)
+            HStack(spacing: 0) {
+                QueueTab(count: queueCount, isSelected: showsQueue, action: onSelectQueue)
+                    .padding(.leading, 16)
 
-                        BoardTab(
-                            board: board,
-                            isSelected: selectedBoardID == board.id,
-                            isReordering: isReorderingThisTab,
-                            onSelect: { onSelectBoard(board.id) }
-                        )
-                        .onGeometryChange(for: CGRect.self) { proxy in
-                            proxy.frame(in: .named(Self.tabStripCoordinateSpace))
-                        } action: { frame in
-                            tabFrames[board.id] = frame
-                        }
-                        .offset(x: offsetX)
-                        .scaleEffect(isReorderingThisTab ? 1.04 : 1.0)
-                        .zIndex(isReorderingThisTab ? 10 : (isSettlingThisTab ? 5 : 0))
-                        .gesture(tabGesture(for: board.id))
-                        .contextMenu {
-                            if boards.count > 1 {
-                                Button("Move Left") {
-                                    onMoveBoard(board.id, index - 1, true)
-                                }
-                                .disabled(index == 0)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: BoardTabReorderLayout.tabSpacing) {
+                        ForEach(Array(boards.enumerated()), id: \.element.id) { index, board in
+                            let isReorderingThisTab = dragSession?.boardID == board.id && dragSession?.isReordering == true
+                            let isSettlingThisTab = settlingBoardID == board.id && abs(settlingOffsetX) > 0.5
+                            let offsetX = tabOffsetX(for: board.id, index: index)
 
-                                Button("Move Right") {
-                                    onMoveBoard(board.id, index + 1, true)
+                            BoardTab(
+                                board: board,
+                                isSelected: !showsQueue && selectedBoardID == board.id,
+                                isReordering: isReorderingThisTab,
+                                onSelect: { onSelectBoard(board.id) }
+                            )
+                            .onGeometryChange(for: CGRect.self) { proxy in
+                                proxy.frame(in: .named(Self.tabStripCoordinateSpace))
+                            } action: { frame in
+                                tabFrames[board.id] = frame
+                            }
+                            .offset(x: offsetX)
+                            .scaleEffect(isReorderingThisTab ? 1.04 : 1.0)
+                            .zIndex(isReorderingThisTab ? 10 : (isSettlingThisTab ? 5 : 0))
+                            .gesture(tabGesture(for: board.id))
+                            .contextMenu {
+                                if boards.count > 1 {
+                                    Button("Move Left") {
+                                        onMoveBoard(board.id, index - 1, true)
+                                    }
+                                    .disabled(index == 0)
+
+                                    Button("Move Right") {
+                                        onMoveBoard(board.id, index + 1, true)
+                                    }
+                                    .disabled(index == boards.count - 1)
                                 }
-                                .disabled(index == boards.count - 1)
                             }
                         }
-                    }
 
-                    Button(action: onCreateBoard) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color.primary.opacity(0.48))
-                            .frame(width: 28, height: 28)
-                            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                        Button(action: onCreateBoard) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.primary.opacity(0.48))
+                                .frame(width: 28, height: 28)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                        .help("New board")
                     }
-                    .buttonStyle(.plain)
-                    .help("New board")
+                    .padding(.leading, 8)
+                    .padding(.trailing, 16)
+                    .padding(.vertical, 9)
+                    .coordinateSpace(name: Self.tabStripCoordinateSpace)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-                .coordinateSpace(name: Self.tabStripCoordinateSpace)
             }
 
             Rectangle()
@@ -1192,7 +1236,7 @@ private struct BoardColumnView: View {
     }
 }
 
-private struct TaskSectionHeader: View {
+struct TaskSectionHeader: View {
     let title: String
     let count: Int
     let systemImage: String
@@ -1220,7 +1264,7 @@ private struct TaskSectionHeader: View {
     }
 }
 
-private struct TaskSectionSurface<Content: View>: View {
+struct TaskSectionSurface<Content: View>: View {
     let isEmpty: Bool
     let emptyText: String
     @ViewBuilder let content: Content

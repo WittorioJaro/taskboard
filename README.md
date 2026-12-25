@@ -205,7 +205,8 @@ for the data contract they use.
 ## Agent queue
 
 Click the tray button on a task, on the Mac or the web app, to queue it for your
-agent. Click again to take it back out. In Quick Capture, Return adds the task and
+agent. Click again to take it back out. The **Queue** tab, in front of the boards,
+shows what is waiting, what the agent is working on, and what it finished. In Quick Capture, Return adds the task and
 queues it if the board has a project; ⌘Return only adds it.
 
 An agent on a Mac running taskboard works through the queue with `taskboard-cli`,
@@ -218,8 +219,8 @@ taskboard-cli finish TASK_ID    # moves it to Done
 taskboard-cli release TASK_ID   # puts it back
 ```
 
-See [local agent access](./docs/local-agent-access.md#task-queue) for an
-instruction to give the agent. An agent on another machine can use Firebase
+To set up an agent, click **Copy agent instructions** in the Queue tab and paste them
+to it. See also [local agent access](./docs/local-agent-access.md#task-queue). An agent on another machine can use Firebase
 instead; see [the remote guide](./docs/remote-agent-access.md#task-queue).
 
 Use the **t3** button in the board header to link a board to a T3 Code project.
@@ -271,7 +272,7 @@ Without sync, task data never needs to leave the Mac. The app contacts GitHub on
 ~/Library/Application Support/taskboard/boards.json
 ```
 
-The PWA caches data in browser storage. When Firebase sync is enabled, each authenticated user can access their own snapshot; a separate agent can also access it when explicitly granted through the Realtime Database rules. The Mac stores its refresh token in Keychain; project configuration remains local to each client.
+The PWA caches data in browser storage. When Firebase sync is enabled, each authenticated user can access their own snapshot; a separate agent can also access it when explicitly granted through the Realtime Database rules. The Mac stores its refresh token in a file only your user account can read; project configuration remains local to each client.
 
 Before experimenting with sync or schema changes, exporting a PWA JSON backup is recommended.
 
@@ -308,6 +309,8 @@ Sources/taskboard/
   TaskBoardStore.swift        State, task operations, and persistence
   Models.swift                Board, task, attachment, and theme models
   TaskQueueButton.swift       Adds a task to the agent queue
+  QueueView.swift             Queue tab: waiting, working, and finished tasks
+  PrivateFile.swift           Sign-in tokens in user-only files
   AttachmentSupport.swift     Image storage, copy and paste, and thumbnails
   AppUpdater.swift            Updates from GitHub releases
   T3CodeClient.swift          T3 Code MCP client, sign-in, and project list

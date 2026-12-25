@@ -169,11 +169,11 @@ struct SettingsView: View {
                         .textCase(.uppercase)
 
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Click the tray button on a task to add it to the queue. Your agent takes tasks from it with taskboard-cli, and gets the project and images with each one.")
+                        Text("Click the tray button on a task to add it to the queue. The Queue tab in the main window shows what is waiting, what your agent is working on, and what it finished.")
                             .font(.system(size: 12, weight: .medium, design: .rounded))
                             .foregroundStyle(Color.primary.opacity(0.56))
 
-                        Text("A claimed task moves to Running, then to Done when the agent finishes. Link a board to its T3 Code project with the t3 button in the board header so the agent knows where to work.")
+                        Text("To connect an agent, open the Queue tab, copy the agent instructions, and paste them to it. Link a board to its T3 Code project with the t3 button in the board header so the agent knows where to work.")
                             .font(.system(size: 12, weight: .medium, design: .rounded))
                             .foregroundStyle(Color.primary.opacity(0.46))
                     }
@@ -225,8 +225,6 @@ private struct FirebaseSyncSettingsSection: View {
     @AppStorage(FirebasePreferences.apiKeyKey) private var apiKey = ""
     @AppStorage(FirebasePreferences.emailKey) private var email = ""
     @State private var password = ""
-    // Keychain lookups can wait for macOS approval. Never run them while
-    // constructing or rendering Settings on the main thread.
     @State private var statusMessage = ""
     @State private var isConnecting = false
 
