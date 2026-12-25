@@ -474,9 +474,9 @@ def cmd_lane(data, args):
         t.pop('completedAt', None)
         insert_open(b, t)
     t.pop('isManuallyRunning', None)
-    t['statusOverride'] = args.lane
-    if args.lane != 'todo':
+    if args.lane != 'todo' or lane_of(t) != 'todo':
         t.pop('queuedAt', None)
+    t['statusOverride'] = args.lane
     return {'changed': f'moved to lane {args.lane}' + (' (task was completed; reopened it)' if reopened else ''),
             'task': describe(b, t)}
 
@@ -554,8 +554,7 @@ def cmd_claim(data, args):
     if not waiting:
         return {'changed': 'nothing (the queue is empty)', 'task': None}
     b, t = waiting[0]
-    t.pop('queuedAt')
-    t['statusOverride'] = 'running'
+    t['statusOverride'] = 'running'  # queuedAt stays: the Queue tab shows who has the task.
     return {'changed': 'claimed task (lane running)', 'task': describe_queued(b, t)}
 
 
@@ -573,7 +572,6 @@ def cmd_finish(data, args):
     b, t = find_task(data, args.task)
     if t.get('isCompleted'):
         return {'changed': 'nothing (already completed)', 'task': describe(b, t)}
-    t.pop('queuedAt', None)
     t['statusOverride'] = 'done'
     return {'changed': 'finished task (lane done)', 'task': describe(b, t)}
 

@@ -12,7 +12,7 @@ export type TaskItem = {
   plannedFor?: string | null;
   todayOrder?: number | null;
   dueDate?: string | null;
-  /** Set while the task waits in the agent queue. */
+  /** When the task was handed to the agent. Kept until the user moves or completes it. */
   queuedAt?: number | null;
   attachments: TaskAttachment[];
 };
@@ -48,9 +48,16 @@ export function normalizeSnapshot(snapshot: Snapshot): Snapshot {
   };
 }
 
-/** Waiting for the agent. Tasks moved out of Todo are no longer offered. */
-export const isQueued = (task: TaskItem) =>
-  task.queuedAt != null && !task.isCompleted && (task.statusOverride ?? "todo") === "todo";
+export type AgentState = "waiting" | "working" | "finished";
+
+export function agentState(task: TaskItem): AgentState | null {
+  if (task.queuedAt == null || task.isCompleted) return null;
+  if (task.statusOverride === "running") return "working";
+  return task.statusOverride === "done" ? "finished" : "waiting";
+}
+
+/** Waiting for the agent to take it. */
+export const isQueued = (task: TaskItem) => agentState(task) === "waiting";
 
 export type Theme = {
   id: string;

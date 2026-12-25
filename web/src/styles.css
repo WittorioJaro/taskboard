@@ -252,3 +252,16 @@ button { color: inherit; }
 .image-viewer { position: fixed; z-index: 40; inset: 0; display: grid; place-items: center; padding: calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px); background: rgba(0,0,0,.86); }
 .image-viewer img { max-width: 100%; max-height: calc(100dvh - 32px); object-fit: contain; border-radius: 8px; }
 .image-viewer button { position: absolute; top: calc(env(safe-area-inset-top) + 14px); right: 14px; width: 40px; height: 40px; border: 0; border-radius: 50%; background: rgba(40,44,52,.9); color: white; font-size: 24px; cursor: pointer; }
+
+.queue-tab { background: rgba(255,255,255,.035); }
+.board-tab.queue-tab svg { width: 16px; height: 16px; }
+.board-tab.queue-tab b { color: var(--accent); }
+.queue-intro { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.queue-intro p { flex: 1 1 240px; margin: 0; color: rgba(255,255,255,.55); font-size: 13px; line-height: 1.5; }
+.queue-intro svg { width: 16px; height: 16px; vertical-align: -3px; }
+.queue-card { cursor: default; touch-action: auto; }
+.queue-card p { margin: 0; color: rgba(255,255,255,.9); font-size: 16px; font-weight: 800; line-height: 1.35; overflow-wrap: anywhere; }
+.queue-board { margin-top: 7px; padding: 0; border: 0; background: transparent; font-size: 11px; font-weight: 700; cursor: pointer; }
+.queue-action { flex: none; min-height: 34px; padding: 0 13px; border: 0; border-radius: 11px; background: rgba(255,255,255,.08); color: rgba(255,255,255,.75); font-size: 12px; font-weight: 700; cursor: pointer; }
+.queue-action.primary { background: var(--accent); color: #07100e; }
+.queue-action:focus-visible, .queue-board:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

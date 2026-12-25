@@ -1,6 +1,4 @@
 import Foundation
-import LocalAuthentication
-import Security
 
 enum FirebasePreferences {
     static let databaseURLKey = "firebaseDatabaseURL"
@@ -17,73 +15,14 @@ enum FirebasePreferences {
         return !(defaults.string(forKey: databaseURLKey) ?? "").isEmpty
             && !(defaults.string(forKey: apiKeyKey) ?? "").isEmpty
     }
-
-    static var isConfigured: Bool {
-        isEnabled && hasProjectConfiguration && FirebaseSessionStore.exists()
-    }
 }
+
+private let sessionFile = PrivateFile("firebase-session.json")
 
 struct FirebaseAuthSession: Codable, Sendable {
     var idToken: String
     var refreshToken: String
     let userID: String
-}
-
-private enum FirebaseSessionStore {
-    private static let service = "com.wiktorjarochiewicz.taskboard.firebase.v1"
-    private static let account = "session"
-
-    static func exists() -> Bool {
-        var query = nonInteractiveQuery
-        query[kSecReturnAttributes as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
-    }
-
-    static func load() -> FirebaseAuthSession? {
-        var query = nonInteractiveQuery
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            NSLog("taskboard Firebase Keychain session unavailable: %d", status)
-            return nil
-        }
-        return try? JSONDecoder().decode(FirebaseAuthSession.self, from: data)
-    }
-
-    static func save(_ session: FirebaseAuthSession) throws {
-        let data = try JSONEncoder().encode(session)
-        let query = nonInteractiveQuery
-        let updated = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(updated))
-        }
-        var item = query
-        item.removeValue(forKey: kSecUseAuthenticationContext as String)
-        item[kSecValueData as String] = data
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
-    }
-
-    static func clear() {
-        SecItemDelete(nonInteractiveQuery as CFDictionary)
-    }
-
-    private static var nonInteractiveQuery: [String: Any] {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecUseAuthenticationContext as String: context,
-        ]
-    }
 }
 
 @MainActor
@@ -172,11 +111,7 @@ final class FirebaseSyncService {
               !key.isEmpty else {
             return nil
         }
-        // The legacy macOS Keychain can block for approval even with a
-        // noninteractive LAContext. Never make AppKit wait for that operation.
-        guard let session = await Task.detached(priority: .userInitiated, operation: {
-            FirebaseSessionStore.load()
-        }).value else { return nil }
+        guard let session = sessionFile.load(FirebaseAuthSession.self) else { return nil }
         return FirebaseSyncService(
             databaseURL: url,
             apiKey: key,
@@ -184,7 +119,7 @@ final class FirebaseSyncService {
             pendingUploadURL: Self.defaultPendingUploadURL,
             accountEmail: defaults.string(forKey: FirebasePreferences.emailKey),
             persistSession: { session in
-                try await Task.detached { try FirebaseSessionStore.save(session) }.value
+                try sessionFile.save(session)
             }
         )
     }
@@ -270,7 +205,7 @@ final class FirebaseSyncService {
             refreshToken: auth.refreshToken,
             userID: auth.localId
         )
-        try await Task.detached { try FirebaseSessionStore.save(session) }.value
+        try sessionFile.save(session)
         let defaults = UserDefaults.standard
         defaults.set(baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")), forKey: FirebasePreferences.databaseURLKey)
         defaults.set(key, forKey: FirebasePreferences.apiKeyKey)
@@ -279,7 +214,7 @@ final class FirebaseSyncService {
     }
 
     static func disconnect() {
-        FirebaseSessionStore.clear()
+        sessionFile.clear()
         UserDefaults.standard.set(false, forKey: FirebasePreferences.enabledKey)
     }
 

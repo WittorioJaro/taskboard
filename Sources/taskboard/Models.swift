@@ -20,13 +20,23 @@ struct TaskItem: Identifiable, Codable, Hashable {
     var plannedFor: String?
     var todayOrder: Int?
     var dueDate: String?
-    /// When the task was handed to the agent queue. Claiming it clears this.
+    /// When the task was handed to the agent. Kept while the agent works on it and
+    /// after it finishes; cleared when the user moves or completes the task.
     var queuedAt: Date?
 
-    /// Waiting for the agent. Tasks moved out of Todo are no longer offered.
-    var isQueued: Bool {
-        queuedAt != nil && !isCompleted && (statusOverride ?? .todo) == .todo
+    enum AgentState { case waiting, working, finished }
+
+    var agentState: AgentState? {
+        guard queuedAt != nil, !isCompleted else { return nil }
+        switch statusOverride ?? .todo {
+        case .todo: return .waiting
+        case .running: return .working
+        case .done: return .finished
+        }
     }
+
+    /// Waiting for the agent to take it.
+    var isQueued: Bool { agentState == .waiting }
 
     init(
         id: UUID = UUID(),

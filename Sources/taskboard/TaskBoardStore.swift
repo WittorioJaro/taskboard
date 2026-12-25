@@ -8,6 +8,15 @@ import Darwin
 import UIKit
 #endif
 
+#if os(macOS)
+struct AgentTask: Identifiable {
+    let board: TaskBoard
+    let task: TaskItem
+    let state: TaskItem.AgentState
+    var id: TaskItem.ID { task.id }
+}
+#endif
+
 @MainActor
 @Observable
 final class TaskBoardStore {
@@ -77,9 +86,7 @@ final class TaskBoardStore {
         }
         if enablesCloudSync {
             Task { [weak self] in
-                // Keychain access can block while macOS validates a newly
-                // installed signature. Let AppKit finish launching first so
-                // any access prompt can be displayed instead of hanging init.
+                // Let the window appear before sync starts.
                 try? await Task.sleep(for: .milliseconds(500))
                 await self?.startPreferredCloudSync()
             }
@@ -275,6 +282,7 @@ final class TaskBoardStore {
 
         withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
             boards[boardIndex].tasks[taskIndex].statusOverride = status
+            boards[boardIndex].tasks[taskIndex].queuedAt = nil
         }
         persist("Move Task")
     }
@@ -311,6 +319,20 @@ final class TaskBoardStore {
         }
     }
 
+    /// Tasks handed to the agent, longest waiting first.
+    func agentTasks(_ state: TaskItem.AgentState) -> [AgentTask] {
+        boards.flatMap { board in
+            board.tasks.filter { $0.agentState == state }.map { AgentTask(board: board, task: $0, state: state) }
+        }
+        .sorted { ($0.task.queuedAt ?? .distantPast) < ($1.task.queuedAt ?? .distantPast) }
+    }
+
+    /// Sync is set up but has no usable sign-in, so changes stay on this Mac.
+    var needsSignIn: Bool {
+        guard case .error = syncStatus, usesFirebase else { return false }
+        return firebaseSync?.requiresSignIn ?? true
+    }
+
     func dequeueTask(taskID: TaskItem.ID, in boardID: TaskBoard.ID) {
         guard let b = boards.firstIndex(where: { $0.id == boardID }),
               let t = boards[b].tasks.firstIndex(where: { $0.id == taskID }),
@@ -345,6 +367,7 @@ final class TaskBoardStore {
         where taskIDs.contains(boards[boardIndex].tasks[taskIndex].id)
             && boards[boardIndex].tasks[taskIndex].statusOverride != nil {
             boards[boardIndex].tasks[taskIndex].statusOverride = nil
+            boards[boardIndex].tasks[taskIndex].queuedAt = nil
             didChange = true
         }
 

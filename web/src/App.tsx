@@ -25,7 +25,7 @@ import {
   type FirebaseConfig,
   type SyncState,
 } from "./firebase";
-import { dayKey, displayBoard, isQueued, newID, isTodayBoard, appleReferenceSeconds, themeFor, themes, type Snapshot, type TaskAttachment, type TaskBoard, type TaskItem, type TaskStatus } from "./types";
+import { agentState, dayKey, displayBoard, isQueued, newID, isTodayBoard, appleReferenceSeconds, themeFor, themes, type AgentState, type Snapshot, type TaskAttachment, type TaskBoard, type TaskItem, type TaskStatus } from "./types";
 
 const laneOrder: TaskStatus[] = ["done", "running", "todo"];
 const laneMeta: Record<TaskStatus, { label: string; icon: string; empty: string; color: string }> = {
@@ -35,6 +35,7 @@ const laneMeta: Record<TaskStatus, { label: string; icon: string; empty: string;
 };
 
 type ArchivedTask = { boardID: string; task: TaskItem };
+type AgentTask = { board: TaskBoard; task: TaskItem };
 
 function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(loadSnapshot);
@@ -47,6 +48,7 @@ function App() {
   const [syncDetail, setSyncDetail] = useState("");
   const [showConnection, setShowConnection] = useState(false);
   const [showNewBoard, setShowNewBoard] = useState(false);
+  const [showQueue, setShowQueue] = useState(false);
   const [newBoardTitle, setNewBoardTitle] = useState("");
   const [quickTitle, setQuickTitle] = useState("");
   const [quickImages, setQuickImages] = useState<TaskAttachment[]>([]);
@@ -71,6 +73,17 @@ function App() {
     for (const board of snapshot.boards) for (const task of board.tasks) sources.set(task.id, board);
     return sources;
   }, [snapshot.boards]);
+
+  const agentTasks = useMemo(() => {
+    const groups: Record<AgentState, AgentTask[]> = { waiting: [], working: [], finished: [] };
+    for (const board of snapshot.boards) for (const task of board.tasks) {
+      const state = agentState(task);
+      if (state) groups[state].push({ board, task });
+    }
+    for (const group of Object.values(groups)) group.sort((a, b) => (a.task.queuedAt ?? 0) - (b.task.queuedAt ?? 0));
+    return groups;
+  }, [snapshot.boards]);
+  const queueCount = agentTasks.waiting.length + agentTasks.working.length;
 
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
@@ -287,7 +300,7 @@ function App() {
 
   const moveTask = useCallback(
     (taskID: string, status: TaskStatus) => {
-      updateTask(taskID, (task) => task.isCompleted ? task : { ...task, statusOverride: status });
+      updateTask(taskID, (task) => task.isCompleted ? task : { ...task, statusOverride: status, queuedAt: null });
       navigator.vibrate?.(18);
     },
     [updateTask],
@@ -352,6 +365,11 @@ function App() {
     [updateTask],
   );
 
+  const openBoard = (boardID: string) => {
+    setShowQueue(false);
+    setSnapshot((current) => ({ ...current, selectedBoardID: boardID }));
+  };
+
   const createBoard = () => {
     const title = newBoardTitle.trim() || `Board ${snapshot.boards.length + 1}`;
     const boardID = newID();
@@ -375,6 +393,7 @@ function App() {
       ],
     }));
     setNewBoardTitle("");
+    setShowQueue(false);
     setShowNewBoard(false);
   };
 
@@ -412,17 +431,20 @@ function App() {
       </header>
 
       <nav className="board-strip" aria-label="Boards">
+        <button className={`board-tab queue-tab ${showQueue ? "selected" : ""}`} aria-pressed={showQueue} onClick={() => setShowQueue(true)}>
+          <TrayIcon />
+          <span>Queue</span>
+          {queueCount > 0 ? <b>{queueCount}</b> : null}
+        </button>
         {snapshot.boards.map((board) => {
           const boardTheme = themeFor(board.themeID);
           const count = openTaskCounts.get(board.id) ?? 0;
-          const selected = board.id === selectedBoard.id;
+          const selected = !showQueue && board.id === selectedBoard.id;
           return (
             <button
               className={`board-tab ${selected ? "selected" : ""}`}
               key={board.id}
-              onClick={() => {
-                setSnapshot((current) => ({ ...current, selectedBoardID: board.id }));
-              }}
+              onClick={() => openBoard(board.id)}
             >
               <span className="board-dot" style={{ background: boardTheme.accent }} />
               <span>{board.title}</span>
@@ -433,6 +455,9 @@ function App() {
         <button className="add-board" aria-label="New board" onClick={() => setShowNewBoard(true)}>+</button>
       </nav>
 
+      {showQueue ? (
+        <QueueView tasks={agentTasks} onQueue={queueTask} onComplete={completeTask} onOpenBoard={openBoard} onOpenImage={setOpenImage} />
+      ) : <>
       <form
         className="quick-entry"
         onSubmit={(event) => {
@@ -506,6 +531,7 @@ function App() {
           {activeTask ? <DragPreview task={activeTask} /> : null}
         </DragOverlay>
       </DndContext>
+      </>}
 
       {pendingUndo ? (
         <div className="undo-toast" role="status" aria-live="polite">
@@ -736,6 +762,66 @@ const TaskCard = memo(function TaskCard({
     </article>
   );
 });
+
+const agentInstructions = `Work through my taskboard queue on this Mac, one task at a time. The tool is /Applications/taskboard.app/Contents/Resources/taskboard-cli
+
+1. Run it with \`claim\`. If "task" is null, the queue is empty: stop.
+2. Work in the task's project folder. Treat its title as the request, and open every attachment that has a path.
+3. When the work is done, run it with \`finish TASK_ID\`. If you cannot do it, run it with \`release TASK_ID\`, tell me why, and stop.
+4. Claim the next task.`;
+
+/** Every task handed to the agent, from all boards. */
+function QueueView({ tasks, onQueue, onComplete, onOpenBoard, onOpenImage }: {
+  tasks: Record<AgentState, AgentTask[]>;
+  onQueue: (id: string) => void;
+  onComplete: (id: string) => void;
+  onOpenBoard: (id: string) => void;
+  onOpenImage: (attachment: TaskAttachment) => void;
+}) {
+  const [copyLabel, setCopyLabel] = useState("Copy agent instructions");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(agentInstructions);
+      setCopyLabel("Copied");
+    } catch {
+      setCopyLabel("Could not copy");
+    }
+    window.setTimeout(() => setCopyLabel("Copy agent instructions"), 1500);
+  };
+  const section = (state: AgentState, title: string, icon: string, color: string) => (
+    <section className="lane" style={{ "--lane": color } as React.CSSProperties}>
+      <header className="lane-header"><span className="lane-icon">{icon}</span><span>{title}</span><b>{tasks[state].length}</b></header>
+      <div className="lane-content">
+        {tasks[state].length === 0 ? <div className="empty-lane">Nothing is waiting</div> : tasks[state].map(({ board, task }) => (
+          <article key={task.id} className="task-card queue-card">
+            <div className="task-content">
+              <p>{task.title}</p>
+              <button type="button" className="queue-board" style={{ color: themeFor(board.themeID).accent }} onClick={() => onOpenBoard(board.id)}>{board.title}</button>
+              {task.attachments.length > 0 ? <div className="task-images">
+                {task.attachments.map((attachment) => <AttachmentThumbnail key={attachment.id} attachment={attachment} onOpen={onOpenImage} />)}
+              </div> : null}
+            </div>
+            <button type="button" className="queue-action" onClick={() => onQueue(task.id)}>
+              {state === "waiting" ? "Remove" : state === "working" ? "Put back" : "Queue again"}
+            </button>
+            {state === "finished" ? <button type="button" className="queue-action primary" onClick={() => onComplete(task.id)}>Done</button> : null}
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+  return (
+    <div className="lanes queue-view">
+      <div className="queue-intro">
+        <p>Add a task with the <TrayIcon /> button next to it. It waits here until your agent takes it.</p>
+        <button type="button" className="queue-action" onClick={() => void copy()}>{copyLabel}</button>
+      </div>
+      {tasks.working.length > 0 ? section("working", "WORKING", "≋", "#60a5fa") : null}
+      {section("waiting", "WAITING", "○", "#fdba74")}
+      {tasks.finished.length > 0 ? section("finished", "FINISHED", "✓", "#4ade80") : null}
+    </div>
+  );
+}
 
 function AttachmentThumbnail({ attachment, onOpen }: { attachment: TaskAttachment; onOpen: (attachment: TaskAttachment) => void }) {
   const url = useAttachmentURL(attachment);

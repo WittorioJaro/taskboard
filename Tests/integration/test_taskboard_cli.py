@@ -135,7 +135,7 @@ class TaskboardCLITests(unittest.TestCase):
         self.assertEqual(self.cli('claim', 'AAAAAAAA')['task']['title'], 'First')
         self.cli('finish', 'AAAAAAAA')
         task = self.task('AAAAAAAA-0000-0000-0000-000000000001')
-        self.assertEqual((task['statusOverride'], 'queuedAt' in task, task['unknown']), ('done', False, 'kept'))
+        self.assertEqual((task['statusOverride'], 'queuedAt' in task, task['unknown']), ('done', True, 'kept'))
 
     def test_starting_or_completing_a_task_takes_it_off_the_queue(self):
         self.queue_first()
@@ -144,6 +144,12 @@ class TaskboardCLITests(unittest.TestCase):
         self.cli('lane', 'AAAAAAAA', 'todo')
         self.cli('reopen', 'CCCCCCCC')
         self.assertEqual(self.cli('queue')['tasks'], [])
+
+    def test_moving_a_claimed_task_back_by_hand_does_not_queue_it(self):
+        self.queue_first()
+        self.cli('claim', 'AAAAAAAA')
+        self.cli('lane', 'AAAAAAAA', 'todo')
+        self.assertEqual([t['title'] for t in self.cli('queue')['tasks']], ['Older'])
 
     def test_claim_waits_for_an_image_that_is_still_syncing(self):
         image = self.queue_first(image=False)

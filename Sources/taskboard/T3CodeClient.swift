@@ -408,32 +408,16 @@ actor T3CodeClient {
     }
 }
 
-/// The MCP credential lives in a user-only file rather than the keychain: any
-/// process running as this user can mint an equivalent one with the local `t3`
-/// CLI, so the keychain adds no protection, only an access prompt after every
-/// ad-hoc rebuild.
 private enum T3TokenStore {
-    private static var url: URL {
-        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        return applicationSupport
-            .appendingPathComponent("taskboard", isDirectory: true)
-            .appendingPathComponent("t3-mcp-token", isDirectory: false)
-    }
+    private static let file = PrivateFile("t3-mcp-token")
 
     static func load() -> String? {
-        guard let token = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        let token = file.load().map { String(decoding: $0, as: UTF8.self) }?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return token?.isEmpty == false ? token : nil
     }
 
-    static func save(_ token: String) {
-        let fileManager = FileManager.default
-        try? fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        fileManager.createFile(atPath: url.path, contents: Data(token.utf8), attributes: [.posixPermissions: 0o600])
-    }
+    static func save(_ token: String) { try? file.save(Data(token.utf8)) }
 
-    static func clear() {
-        try? FileManager.default.removeItem(at: url)
-    }
+    static func clear() { file.clear() }
 }

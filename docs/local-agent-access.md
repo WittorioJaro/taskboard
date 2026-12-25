@@ -47,7 +47,7 @@ the tool.
 
 The tray button in the Mac and web apps queues a task for an agent. `claim` takes
 the longest-waiting one, moves it to Running, and prints its project and image
-files. Two agents never get the same task. The app downloads images added on
+files. The Queue tab shows it as working until `finish`. Two agents never get the same task. The app downloads images added on
 other devices; `claim` waits up to 30 seconds for any that are still on the way.
 
 To have an agent work through the queue, add this to its instructions:

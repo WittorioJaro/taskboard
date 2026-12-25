@@ -1,7 +1,5 @@
 import Foundation
-import LocalAuthentication
 import Realtime
-import Security
 
 enum SupabasePreferences {
     static let urlKey = "supabaseProjectURL"
@@ -15,7 +13,7 @@ enum SupabasePreferences {
     }
 
     static var isConfigured: Bool {
-        hasProjectConfiguration && SupabaseSessionStore.load() != nil
+        hasProjectConfiguration && sessionFile.load(SupabaseAuthSession.self) != nil
     }
 }
 
@@ -25,79 +23,7 @@ private struct SupabaseAuthSession: Codable {
     let userID: UUID
 }
 
-private enum SupabaseSessionStore {
-    private static let service = "com.wiktorjarochiewicz.taskboard.supabase.v2"
-    private static let account = "session"
-
-    static func load() -> SupabaseAuthSession? {
-        if let migrationURL,
-           let data = try? Data(contentsOf: migrationURL),
-           let session = try? JSONDecoder().decode(SupabaseAuthSession.self, from: data) {
-            do {
-                try save(session)
-                try? FileManager.default.removeItem(at: migrationURL)
-            } catch {
-                NSLog("taskboard session migration error: \(error.localizedDescription)")
-            }
-            return session
-        }
-
-        if let session = load(service: service) {
-            return session
-        }
-        return nil
-    }
-
-    private static func load(service: String) -> SupabaseAuthSession? {
-        var query = nonInteractiveQuery(service: service)
-        query.merge([
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]) { _, new in new }
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return try? JSONDecoder().decode(SupabaseAuthSession.self, from: data)
-    }
-
-    static func save(_ session: SupabaseAuthSession) throws {
-        let data = try JSONEncoder().encode(session)
-        let query = nonInteractiveQuery(service: service)
-        SecItemDelete(query as CFDictionary)
-        var item = query
-        item.removeValue(forKey: kSecUseAuthenticationContext as String)
-        item[kSecValueData as String] = data
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
-    }
-
-    static func clear() {
-        let query = nonInteractiveQuery(service: service)
-        SecItemDelete(query as CFDictionary)
-        if let migrationURL {
-            try? FileManager.default.removeItem(at: migrationURL)
-        }
-    }
-
-    private static var migrationURL: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("taskboard", isDirectory: true)
-            .appendingPathComponent("supabase-session-migration.json", isDirectory: false)
-    }
-
-    private static func nonInteractiveQuery(service: String) -> [String: Any] {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecUseAuthenticationContext as String: context,
-        ]
-    }
-}
+private let sessionFile = PrivateFile("supabase-session.json")
 
 @MainActor
 final class SupabaseSyncService {
@@ -167,7 +93,7 @@ final class SupabaseSyncService {
               let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               let key = defaults.string(forKey: SupabasePreferences.anonKeyKey),
               !key.isEmpty,
-              let session = SupabaseSessionStore.load() else {
+              let session = sessionFile.load(SupabaseAuthSession.self) else {
             return nil
         }
         baseURL = url
@@ -197,7 +123,7 @@ final class SupabaseSyncService {
         let (data, response) = try await URLSession.shared.data(for: request)
         try validate(response: response, data: data)
         let auth = try JSONDecoder().decode(AuthResponse.self, from: data)
-        try SupabaseSessionStore.save(.init(
+        try sessionFile.save(SupabaseAuthSession(
             accessToken: auth.accessToken,
             refreshToken: auth.refreshToken,
             userID: auth.user.id
@@ -209,7 +135,7 @@ final class SupabaseSyncService {
     }
 
     static func disconnect() {
-        SupabaseSessionStore.clear()
+        sessionFile.clear()
     }
 
     func fetchSnapshot() async throws -> TaskBoardSnapshot? {
@@ -403,7 +329,7 @@ final class SupabaseSyncService {
         try Self.validate(response: response, data: data)
         let auth = try decoder.decode(AuthResponse.self, from: data)
         session = .init(accessToken: auth.accessToken, refreshToken: auth.refreshToken, userID: auth.user.id)
-        try SupabaseSessionStore.save(session)
+        try sessionFile.save(session)
         await realtimeClient.setAuth(session.accessToken)
     }
 
